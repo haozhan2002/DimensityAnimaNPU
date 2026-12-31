@@ -130,3 +130,13 @@ adb shell am start -n com.dimensity.anima/.MainActivity `
   --ez sequential true --ez strict_npu true
 adb pull /sdcard/Android/data/com.dimensity.anima/files/last_output.png .
 ```
+
+---
+
+## 开源协议与第三方模型声明
+
+- **本项目源码协议**：本仓库中的所有自研代码（Android 客户端、纯 Python 模型转换器与发布脚本等）采用 **[GNU General Public License v3.0 (GPL-3.0)](./LICENSE)** 开源协议。任何基于本项目源码进行的修改、二次开发或重新打包分发（包括但不限于修改名称、界面或集成后分发 APK），均须保留版权声明并在 **GPL-3.0** 协议下公开完整修改后的源代码。
+- **第三方依赖库**：本项目使用了 Google AI Edge LiteRT (`Apache-2.0`)、AndroidX / Material Components (`Apache-2.0`)、Kotlin Coroutines (`Apache-2.0`) 及 NumPy (`BSD-3-Clause`)，均兼容 GPL-3.0。
+- **第三方模型权重**：魔搭（ModelScope）模型仓中托管的权重文件不包含在本源码仓库内，仍各自遵循其原始上游许可协议：
+  - **Anima-Turbo (v1.1 / v1.2)**：遵循 [CircleStone Labs Non-Commercial License](https://www.modelscope.cn/models/circlestone-labs/Anima)（个人使用及生成图片商用允许，禁止作为付费云端 API 或商业软件产品打包牟利）。
+  - **Qwen3-0.6B** & **Wan 2.1 VAE**：遵循 `Apache-2.0`。
