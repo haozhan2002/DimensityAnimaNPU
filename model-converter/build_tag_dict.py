@@ -522,7 +522,8 @@ def main():
         tsv_lines.append(f"{tag}\t{cat}\t{count}\t{zh}\t{aliases}")
 
     tsv_bytes = ("\n".join(tsv_lines) + "\n").encode("utf-8")
-    gz_path = out_dir / "anima_danbooru_zh.tsv.gz"
+    # Use .bin (not .gz) because Android aapt2 strips the .gz extension from assets/ files
+    gz_path = out_dir / "anima_danbooru_zh.bin"
     with gzip.open(gz_path, "wb", compresslevel=9) as f:
         f.write(tsv_bytes)
 

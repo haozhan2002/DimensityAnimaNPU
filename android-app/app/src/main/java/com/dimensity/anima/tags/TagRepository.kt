@@ -423,7 +423,7 @@ class TagIndex(
  */
 object TagRepository {
     private const val TAG = "DimensityAnima.Tags"
-    private const val ASSET_TSV_GZ = "tags/anima_danbooru_zh.tsv.gz"
+    private const val ASSET_DICT_BIN = "tags/anima_danbooru_zh.bin"
     private const val ASSET_CATEGORIES_JSON = "tags/anima_tag_categories.json"
     private const val CUSTOM_DIR = "custom_tags"
     private const val CUSTOM_FILE = "active_custom.tsv.gz"
@@ -465,11 +465,18 @@ object TagRepository {
         loaded
     }
 
+    private fun openBuiltInAssetStream(context: Context): InputStream {
+        val buf = BufferedInputStream(context.assets.open(ASSET_DICT_BIN), 65536)
+        buf.mark(4)
+        val b0 = buf.read()
+        val b1 = buf.read()
+        buf.reset()
+        return if (b0 == 0x1f && b1 == 0x8b) GZIPInputStream(buf) else buf
+    }
+
     private fun loadBuiltInIndex(context: Context): TagIndex {
-        return context.assets.open(ASSET_TSV_GZ).use { raw ->
-            GZIPInputStream(BufferedInputStream(raw, 65536)).use { gz ->
-                TagIndex.parseTsv(gz, sourceLabel = "内置 Anima+Danbooru 全量中英库", isCustom = false)
-            }
+        return openBuiltInAssetStream(context).use { stream ->
+            TagIndex.parseTsv(stream, sourceLabel = "内置 Anima+Danbooru 全量中英库", isCustom = false)
         }
     }
 
@@ -537,20 +544,18 @@ object TagRepository {
         val merged = LinkedHashMap<String, MutRec>(if (mergeWithBuiltIn) 160_000 else importedEntries.size + 1024)
 
         if (mergeWithBuiltIn) {
-            appCtx.assets.open(ASSET_TSV_GZ).use { raw ->
-                GZIPInputStream(BufferedInputStream(raw, 65536)).use { gz ->
-                    BufferedReader(InputStreamReader(gz, Charsets.UTF_8), 65536).use { r ->
-                        while (true) {
-                            val line = r.readLine() ?: break
-                            val parts = line.split('\t')
-                            if (parts.size < 3) continue
-                            val tag = parts[0]
-                            val cat = parts[1].toIntOrNull() ?: 0
-                            val cnt = parts[2].toIntOrNull() ?: 0
-                            val zh = parts.getOrNull(3) ?: ""
-                            val al = parts.getOrNull(4) ?: ""
-                            merged[tag] = MutRec(cat, cnt, zh, al)
-                        }
+            openBuiltInAssetStream(appCtx).use { stream ->
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 65536).use { r ->
+                    while (true) {
+                        val line = r.readLine() ?: break
+                        val parts = line.split('\t')
+                        if (parts.size < 3) continue
+                        val tag = parts[0]
+                        val cat = parts[1].toIntOrNull() ?: 0
+                        val cnt = parts[2].toIntOrNull() ?: 0
+                        val zh = parts.getOrNull(3) ?: ""
+                        val al = parts.getOrNull(4) ?: ""
+                        merged[tag] = MutRec(cat, cnt, zh, al)
                     }
                 }
             }

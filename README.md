@@ -78,7 +78,7 @@
 │   ├── generate_probe_models.py   # 内置探针生成器
 │   └── verify_tflite.py           # 独立 TFLite FlatBuffer 二进制结构校验器
 ├── release/
-│   └── DimensityAnimaNPU-v1.3.0-arm64-release.apk  # 已签名可直接分发的正式版 APK (~25 MB)
+│   └── DimensityAnimaNPU-v1.3.1-arm64-release.apk  # 已签名可直接分发的正式版 APK (~25 MB)
 └── scripts/
     ├── debug_phone.ps1            # 一键 ADB 设备摸底 + 安装 APK + 自动跑压测 + 抓日志
     └── push_anima_models.ps1      # 一键推送转换好的 Anima 模型包到手机
@@ -86,10 +86,10 @@
 
 ---
 
-## 快速上手（分发版 v1.3.0 · 内置 Anima-Turbo v1.2 + 15万离线中英 Tag 补全）
+## 快速上手（分发版 v1.3.1 · 内置 Anima-Turbo v1.2 + 15万离线中英 Tag 补全）
 
 ### 方式 A：终端用户直接使用（推荐）
-1. 前往 [GitHub Releases](https://github.com/haozhan2002/DimensityAnimaNPU/releases) 下载正式签名版 APK（`DimensityAnimaNPU-v1.3.0-arm64-release.apk`，约 **25 MB**，`arm64-v8a`，适配 Android 15/16 Edge-to-Edge 状态栏与导航栏安全区），或自行编译。
+1. 前往 [GitHub Releases](https://github.com/haozhan2002/DimensityAnimaNPU/releases) 下载正式签名版 APK（`DimensityAnimaNPU-v1.3.1-arm64-release.apk`，约 **25 MB**，`arm64-v8a`，适配 Android 15/16 Edge-to-Edge 状态栏与导航栏安全区），或自行编译。
 2. *(非天玑 9400/9500 的天玑机主建议先切到「NPU 压测」点一键验机：零流量内置 4 MB Anima 同架构单层探针，确认 `isNonCpuFullyAccelerated=true` 后再下载大模型！)*
 3. 打开 App 进入 **「模型管理」** 标签页，默认仓库已预填最新魔搭公开仓 **`caacobe/anima-turbo-v1.2-dimensity-npu`**（点击「切换版本」也可一键切换 `v1.2 / v1.1` 或自定义镜像，升级时自动跳过未变的 1 GB 文本/VAE 文件并清理旧缓存）。
 4. 点击 **「从魔搭一键下载 / 续传」**（支持前台通知栏保活、HTTP `Range` 断点续传与 SHA-256 逐文件校验，建议预留 ≥ 8.5 GB 空间）。

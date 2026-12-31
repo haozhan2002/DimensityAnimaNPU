@@ -103,10 +103,12 @@ class TagAutocompleteHelper(
         activeToken = token
         searchJob = scope.launch {
             delay(55L)
-            val index = getIndex()
-            val results = withContext(Dispatchers.Default) {
-                index.search(q, limit = 24)
-            }
+            val results = runCatching {
+                val index = getIndex()
+                withContext(Dispatchers.Default) {
+                    index.search(q, limit = 24)
+                }
+            }.getOrElse { emptyList() }
             if (!editText.hasFocus()) return@launch
             if (results.isEmpty()) {
                 panelView.visibility = View.GONE

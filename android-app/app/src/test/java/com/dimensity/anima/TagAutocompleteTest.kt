@@ -105,7 +105,7 @@ class TagAutocompleteTest {
 
     @Test
     fun builtIn150kDictionary_loadsFastAndSearchesEnglishChineseAndArtists() {
-        val assetFile = File("src/main/assets/tags/anima_danbooru_zh.tsv.gz")
+        val assetFile = File("src/main/assets/tags/anima_danbooru_zh.bin")
         if (!assetFile.isFile) return
 
         val t0 = System.nanoTime()
