@@ -1,6 +1,7 @@
 package com.dimensity.anima.npu
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.os.SystemClock
 import android.util.Log
 import com.google.ai.edge.litert.Accelerator
@@ -41,34 +42,61 @@ class LiteRtNpuEngine(private val context: Context) : AutoCloseable {
     }
 
     private var environment: Environment? = null
-    private val gpuCacheDir: File = File(context.noBackupFilesDir, "litert_gpu_cache").apply { mkdirs() }
+    private var activeNpuCacheDir: File? = null
+    private val defaultGpuCacheDir: File = File(context.noBackupFilesDir, "litert_gpu_cache").apply { mkdirs() }
+
+    /**
+     * ContextWrapper whose [getCacheDir] points at a dedicated per-model, per-resolution
+     * NPU compilation cache folder (`cache/npu_slots/<slotId>/s<seqLen>/`).
+     * LiteRT 2.5.0's `Environment.create(ctx, ...)` reads `ctx.cacheDir` directly, giving
+     * clean physical cache isolation with zero reflection or hacks.
+     */
+    private class ScopedCacheContext(base: Context, private val customCacheDir: File) : ContextWrapper(base) {
+        override fun getCacheDir(): File = customCacheDir.apply { mkdirs() }
+    }
 
     @Synchronized
-    fun getOrCreateEnvironment(): Environment {
-        environment?.let { return it }
+    fun getOrCreateEnvironment(npuCacheDir: File? = null): Environment {
+        val targetCacheDir = npuCacheDir?.apply { mkdirs() }
+        if (environment != null && activeNpuCacheDir?.absolutePath == targetCacheDir?.absolutePath) {
+            return environment!!
+        }
+        // Switch cache scope cleanly if moving to a different model slot or resolution bucket
+        if (environment != null) {
+            runCatching { environment?.close() }
+            environment = null
+            activeNpuCacheDir = null
+        }
 
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val options = mapOf(
             Environment.Option.CompilerPluginLibraryDir to nativeDir,
             Environment.Option.DispatchLibraryDir to nativeDir
         )
+        val envContext: Context = if (targetCacheDir != null) {
+            ScopedCacheContext(context, targetCacheDir)
+        } else {
+            context
+        }
 
         val env = try {
             val provider = BuiltinNpuAcceleratorProvider(context, NpuCompatibilityChecker.Mediatek)
             Log.i(
                 TAG,
                 "Creating LiteRT Environment with BuiltinNpuAcceleratorProvider(Mediatek): " +
-                    "supported=${provider.isDeviceSupported()}, libraryReady=${provider.isLibraryReady()}, nativeDir=$nativeDir"
+                    "supported=${provider.isDeviceSupported()}, libraryReady=${provider.isLibraryReady()}, " +
+                    "cacheDir=${envContext.cacheDir.absolutePath}"
             )
-            Environment.create(context, provider, options)
+            Environment.create(envContext, provider, options)
         } catch (t: Throwable) {
-            Log.w(TAG, "Fallback to plain Environment.create(context, options): ${t.message}", t)
-            Environment.create(context, options)
+            Log.w(TAG, "Fallback to plain Environment.create(envContext, options): ${t.message}", t)
+            Environment.create(envContext, options)
         }
 
         val avail = runCatching { env.getAvailableAccelerators() }.getOrElse { emptySet() }
         Log.i(TAG, "LiteRT Environment initialized. Available accelerators: $avail")
         environment = env
+        activeNpuCacheDir = targetCacheDir
         return env
     }
 
@@ -88,20 +116,26 @@ class LiteRtNpuEngine(private val context: Context) : AutoCloseable {
     fun loadFromFile(
         filePath: String,
         mode: ExecutionMode,
-        customCacheKey: String? = null
+        customCacheKey: String? = null,
+        npuCacheDir: File? = null,
+        gpuCacheDir: File? = null
     ): LoadedModelSession {
         val file = File(filePath)
         require(file.exists()) { "模型文件不存在: $filePath" }
-        val env = getOrCreateEnvironment()
+        val env = getOrCreateEnvironment(npuCacheDir)
         val key = customCacheKey ?: "${file.name}_${file.length()}"
-        val opts = buildOptions(mode, cacheKey = key)
+        val opts = buildOptions(mode, cacheKey = key, gpuDir = gpuCacheDir ?: defaultGpuCacheDir)
         val t0 = SystemClock.elapsedRealtime()
         val compiled = CompiledModel.create(file.absolutePath, opts, env)
         val dt = SystemClock.elapsedRealtime() - t0
         return wrapSession(compiled, mode, dt, file.name)
     }
 
-    private fun buildOptions(mode: ExecutionMode, cacheKey: String): CompiledModel.Options {
+    private fun buildOptions(
+        mode: ExecutionMode,
+        cacheKey: String,
+        gpuDir: File = defaultGpuCacheDir
+    ): CompiledModel.Options {
         return when (mode) {
             ExecutionMode.NPU_STRICT -> CompiledModel.Options(Accelerator.NPU).apply {
                 disableAutoFallbackToCpu()
@@ -114,19 +148,20 @@ class LiteRtNpuEngine(private val context: Context) : AutoCloseable {
                 Accelerator.CPU
             )
             ExecutionMode.GPU -> CompiledModel.Options(Accelerator.GPU).apply {
-                gpuOptions = buildGpuOptions(cacheKey)
+                gpuOptions = buildGpuOptions(cacheKey, gpuDir)
             }
             ExecutionMode.CPU -> CompiledModel.Options(Accelerator.CPU)
         }
     }
 
-    private fun buildGpuOptions(cacheKey: String): CompiledModel.GpuOptions {
+    private fun buildGpuOptions(cacheKey: String, gpuDir: File): CompiledModel.GpuOptions {
+        gpuDir.mkdirs()
         return CompiledModel.GpuOptions(
             constantTensorSharing = true,
             infiniteFloatCapping = true,
             allowSrcQuantizedFcConvOps = true,
             precision = CompiledModel.GpuOptions.Precision.FP16,
-            serializationDir = gpuCacheDir.absolutePath,
+            serializationDir = gpuDir.absolutePath,
             modelCacheKey = cacheKey,
             serializeProgramCache = true
         )
@@ -186,5 +221,6 @@ class LiteRtNpuEngine(private val context: Context) : AutoCloseable {
     override fun close() {
         runCatching { environment?.close() }
         environment = null
+        activeNpuCacheDir = null
     }
 }

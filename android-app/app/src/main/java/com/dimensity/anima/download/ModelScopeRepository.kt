@@ -148,7 +148,8 @@ object ModelScopeRepository {
         destDir: File,
         isCancelled: () -> Boolean,
         onStatusVerifying: () -> Unit,
-        onFileProgress: (fileBytesDone: Long) -> Unit
+        onFileProgress: (fileBytesDone: Long) -> Unit,
+        localReuseResolver: ((localName: String, expectedSize: Long, expectedSha256: String) -> File?)? = null
     ): Boolean {
         destDir.mkdirs()
         val finalFile = File(destDir, spec.localName)
@@ -168,6 +169,35 @@ object ModelScopeRepository {
             } else {
                 Log.w(TAG, "Existing ${spec.localName} failed SHA-256 check, redownloading.")
                 finalFile.delete()
+            }
+        }
+
+        // 1b. Reuse identical shared file (e.g. Qwen3-0.6B / LLMAdapter / Tokenizers) from another installed slot
+        if (localReuseResolver != null && spec.sha256.isNotBlank()) {
+            onStatusVerifying()
+            val reusable = localReuseResolver(spec.localName, spec.size, spec.sha256)
+            if (reusable != null && reusable.isFile && reusable.length() == spec.size) {
+                Log.i(TAG, "Reusing identical local file ${spec.localName} from ${reusable.parentFile?.name} (0 network bytes)")
+                var copied = 0L
+                val buf = ByteArray(BUFFER_BYTES)
+                FileInputStream(reusable).use { input ->
+                    FileOutputStream(partFile, false).use { output ->
+                        while (true) {
+                            if (isCancelled()) throw DownloadCancelledException()
+                            val n = input.read(buf)
+                            if (n == -1) break
+                            output.write(buf, 0, n)
+                            copied += n
+                            onFileProgress(copied)
+                        }
+                        output.flush()
+                    }
+                }
+                if (finalFile.exists()) finalFile.delete()
+                if (partFile.renameTo(finalFile)) {
+                    onFileProgress(spec.size)
+                    return true
+                }
             }
         }
 

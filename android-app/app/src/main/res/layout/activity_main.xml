@@ -479,11 +479,41 @@
                     </androidx.constraintlayout.widget.ConstraintLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- Quick Steps Preset Row -->
+                <!-- Active Model & Resolution Selector Rows -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="模型:  "
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnSelectActiveModel"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="36dp"
+                        android:layout_marginStart="4dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:maxLines="1"
+                        android:paddingHorizontal="10dp"
+                        android:text="未选择模型（点击切换） ▾"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
@@ -755,7 +785,7 @@
         </LinearLayout>
 
         <!-- =============================================================== -->
-        <!-- Panel 2: ModelScope Model Manager & Downloader                  -->
+        <!-- Panel 2: Multi-Model Library & Per-Model NPU Cache Manager      -->
         <!-- =============================================================== -->
         <ScrollView
             android:id="@+id/panelModelManager"
@@ -771,121 +801,10 @@
                 android:orientation="vertical"
                 android:padding="14dp">
 
-                <!-- Cloud Download Card (ModelScope) -->
+                <!-- Multi-Model Overview & Add Actions Card -->
                 <com.google.android.material.card.MaterialCardView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    app:cardBackgroundColor="@color/surface_dark"
-                    app:cardCornerRadius="12dp"
-                    app:strokeColor="@color/stroke_subtle"
-                    app:strokeWidth="1dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:padding="14dp">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="魔搭社区（ModelScope）在线下载"
-                            android:textColor="@color/accent_cyan"
-                            android:textSize="14sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:text="国内高速 CDN 直连，支持前台通知栏保活、HTTP Range 断点续传与全文件 SHA-256 校验。一份权重包同时支持天玑全系 NPU 及多分辨率原地切换（无需重复下载）。"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="12sp" />
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                            <com.google.android.material.textfield.TextInputLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:hint="魔搭仓库 ID (owner/repo)">
-
-                                <com.google.android.material.textfield.TextInputEditText
-                                    android:id="@+id/etRepoId"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:inputType="textUri"
-                                    android:singleLine="true"
-                                    android:textSize="12sp" />
-                            </com.google.android.material.textfield.TextInputLayout>
-
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnResetRepoId"
-                                style="@style/Widget.Material3.Button.TextButton"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:minWidth="0dp"
-                                android:paddingHorizontal="8dp"
-                                android:text="切换版本"
-                                android:textSize="11sp" />
-                        </LinearLayout>
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:orientation="horizontal">
-
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnStartDownload"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:text="从魔搭一键下载 / 续传"
-                                android:textStyle="bold" />
-
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnPauseDownload"
-                                style="@style/Widget.Material3.Button.OutlinedButton"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_marginStart="8dp"
-                                android:enabled="false"
-                                android:text="暂停" />
-                        </LinearLayout>
-
-                        <ProgressBar
-                            android:id="@+id/progressDownload"
-                            style="?android:attr/progressBarStyleHorizontal"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:max="100"
-                            android:visibility="gone" />
-
-                        <TextView
-                            android:id="@+id/tvDownloadStatus"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="6dp"
-                            android:fontFamily="monospace"
-                            android:text="等待下载（建议预留 ≥ 8.5 GB 可用空间）"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="11sp" />
-                    </LinearLayout>
-                </com.google.android.material.card.MaterialCardView>
-
-                <!-- Local Model & Storage Card -->
-                <com.google.android.material.card.MaterialCardView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:layout_marginBottom="12dp"
                     app:cardBackgroundColor="@color/surface_dark"
                     app:cardCornerRadius="12dp"
                     app:strokeColor="@color/stroke_subtle"
@@ -907,8 +826,8 @@
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:text="本地模型包与存储状态"
-                                android:textColor="@color/accent_amber"
+                                android:text="多模型库与分分辨率编译缓存管理"
+                                android:textColor="@color/accent_cyan"
                                 android:textSize="14sp"
                                 android:textStyle="bold" />
 
@@ -916,72 +835,187 @@
                                 android:id="@+id/btnRescanModels"
                                 style="@style/Widget.Material3.Button.TextButton"
                                 android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:text="重新扫描" />
+                                android:layout_height="32dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="8dp"
+                                android:text="刷新"
+                                android:textSize="12sp" />
                         </LinearLayout>
 
                         <TextView
-                            android:id="@+id/tvModelStatus"
+                            android:id="@+id/tvStorageSummary"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
                             android:fontFamily="monospace"
-                            android:text="正在扫描模型目录..."
+                            android:text="正在扫描已安装模型与 NPU 编译缓存..."
                             android:textColor="@color/text_secondary"
                             android:textSize="11sp" />
 
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
+                            android:layout_marginTop="10dp"
                             android:orientation="horizontal">
 
                             <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnCopyModelDir"
-                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:id="@+id/btnAddModelScope"
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:text="复制模型目录"
-                                android:textSize="12sp" />
+                                android:layout_height="40dp"
+                                android:layout_weight="1.2"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="+ 下载魔搭模型"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
 
                             <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnVerifyModels"
+                                android:id="@+id/btnAddLocalSlot"
                                 style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
+                                android:layout_height="40dp"
                                 android:layout_marginStart="8dp"
                                 android:layout_weight="1"
-                                android:text="校验完整性"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="+ 本地导入槽位"
                                 android:textSize="12sp" />
                         </LinearLayout>
+
+                        <!-- Optional Legacy Cache Banner (only shown if pre-v1.4 unscoped cache exists) -->
+                        <LinearLayout
+                            android:id="@+id/llLegacyCacheBanner"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:background="@color/surface_elevated"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:paddingHorizontal="10dp"
+                            android:paddingVertical="6dp"
+                            android:visibility="gone">
+
+                            <TextView
+                                android:id="@+id/tvLegacyCacheInfo"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="旧版未分组缓存：0 B"
+                                android:textColor="@color/accent_amber"
+                                android:textSize="11sp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnClearLegacyCache"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="30dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="8dp"
+                                android:text="清理释放"
+                                android:textColor="@color/accent_amber"
+                                android:textSize="11sp" />
+                        </LinearLayout>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Active Download / Precompile Progress Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardModelTaskProgress"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:visibility="gone"
+                    app:cardBackgroundColor="@color/surface_elevated"
+                    app:cardCornerRadius="12dp"
+                    app:strokeColor="@color/accent_cyan"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="12dp">
 
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
+                            android:gravity="center_vertical"
                             android:orientation="horizontal">
 
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnClearCache"
-                                style="@style/Widget.Material3.Button.OutlinedButton"
+                            <TextView
+                                android:id="@+id/tvTaskTitle"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:text="清理 NPU 缓存"
-                                android:textSize="12sp" />
+                                android:text="正在执行任务..."
+                                android:textColor="@color/accent_cyan"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
 
                             <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnDeleteModels"
+                                android:id="@+id/btnCancelModelTask"
                                 style="@style/Widget.Material3.Button.OutlinedButton"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_marginStart="8dp"
-                                android:layout_weight="1"
-                                android:text="删除模型包"
-                                android:textSize="12sp" />
+                                android:layout_width="wrap_content"
+                                android:layout_height="30dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="10dp"
+                                android:text="暂停 / 取消"
+                                android:textSize="11sp" />
                         </LinearLayout>
+
+                        <ProgressBar
+                            android:id="@+id/progressDownload"
+                            style="?android:attr/progressBarStyleHorizontal"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:max="100" />
+
+                        <TextView
+                            android:id="@+id/tvDownloadStatus"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:fontFamily="monospace"
+                            android:text=""
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
+
+                <!-- Dynamic Per-Model Cards Container -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:layout_marginBottom="8dp"
+                    android:text="已管理模型列表（各自独立存储权重与多分辨率编译文件）"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:id="@+id/llModelSlotsContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
+                <TextView
+                    android:id="@+id/tvNoModelsHint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:padding="24dp"
+                    android:text="尚未安装任何模型\n\n点击上方「+ 下载魔搭模型」即可一键获取 Anima-Turbo v1.2 / v1.1\n或自定义魔搭模型仓（多模型可同时共存，共享文本与 VAE 省 1GB+ 流量）"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
             </LinearLayout>
         </ScrollView>
 

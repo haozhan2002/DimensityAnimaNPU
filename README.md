@@ -45,8 +45,10 @@
 │       └── java/com/dimensity/anima/
 │           ├── MainActivity.kt                 # 4 标签 Material 3 UI (Edge-to-Edge 安全区) + ADB 自动化钩子
 │           ├── download/
-│           │   ├── ModelScopeRepository.kt     # 魔搭公开仓直连 (默认 v1.2 / 兼容 v1.1)、Range 续传与 SHA-256 校验
-│           │   └── ModelDownloadService.kt     # 前台通知栏保活下载服务 + 换权重自动清理 NPU 缓存
+│           │   ├── ModelScopeRepository.kt     # 魔搭公开仓直连、Range 续传、跨模型共享权重免重下与 SHA-256 校验
+│           │   └── ModelDownloadService.kt     # 多模型槽位前台通知栏保活下载服务 + 单模型缓存隔离清理
+│           ├── models/
+│           │   └── ModelLibraryRepository.kt   # 多模型库管理 (files/models/slots/) + 分模型分分辨率编译缓存隔离 (cache/npu_slots/)
 │           ├── storage/
 │           │   ├── HistoryRepository.kt        # 本地已生成历史画廊 (大图/参数复用/相册保存/分享/删除)
 │           │   └── PresetRepository.kt         # 多组自定义参数预设管理
@@ -78,7 +80,7 @@
 │   ├── generate_probe_models.py   # 内置探针生成器
 │   └── verify_tflite.py           # 独立 TFLite FlatBuffer 二进制结构校验器
 ├── release/
-│   └── DimensityAnimaNPU-v1.3.1-arm64-release.apk  # 已签名可直接分发的正式版 APK (~25 MB)
+│   └── DimensityAnimaNPU-v1.4.0-arm64-release.apk  # 已签名可直接分发的正式版 APK (~25 MB)
 └── scripts/
     ├── debug_phone.ps1            # 一键 ADB 设备摸底 + 安装 APK + 自动跑压测 + 抓日志
     └── push_anima_models.ps1      # 一键推送转换好的 Anima 模型包到手机
@@ -86,16 +88,18 @@
 
 ---
 
-## 快速上手（分发版 v1.3.1 · 内置 Anima-Turbo v1.2 + 15万离线中英 Tag 补全）
+## 快速上手（分发版 v1.4.0 · 多模型库 + 分分辨率编译管理 + 15万离线中英 Tag 补全）
 
 ### 方式 A：终端用户直接使用（推荐）
-1. 前往 [GitHub Releases](https://github.com/haozhan2002/DimensityAnimaNPU/releases) 下载正式签名版 APK（`DimensityAnimaNPU-v1.3.1-arm64-release.apk`，约 **25 MB**，`arm64-v8a`，适配 Android 15/16 Edge-to-Edge 状态栏与导航栏安全区），或自行编译。
+1. 前往 [GitHub Releases](https://github.com/haozhan2002/DimensityAnimaNPU/releases) 下载正式签名版 APK（`DimensityAnimaNPU-v1.4.0-arm64-release.apk`，约 **25 MB**，`arm64-v8a`，适配 Android 15/16 Edge-to-Edge 状态栏与导航栏安全区），或自行编译。
 2. *(非天玑 9400/9500 的天玑机主建议先切到「NPU 压测」点一键验机：零流量内置 4 MB Anima 同架构单层探针，确认 `isNonCpuFullyAccelerated=true` 后再下载大模型！)*
-3. 打开 App 进入 **「模型管理」** 标签页，默认仓库已预填最新魔搭公开仓 **`caacobe/anima-turbo-v1.2-dimensity-npu`**（点击「切换版本」也可一键切换 `v1.2 / v1.1` 或自定义镜像，升级时自动跳过未变的 1 GB 文本/VAE 文件并清理旧缓存）。
-4. 点击 **「从魔搭一键下载 / 续传」**（支持前台通知栏保活、HTTP `Range` 断点续传与 SHA-256 逐文件校验，建议预留 ≥ 8.5 GB 空间）。
-5. 下载完成后切回 **「生图」**：
+3. 打开 App 进入 **「模型管理」** 标签页（旧版已下载的模型会自动无损零复制迁移为独立模型槽位）：
+   - **多模型共存与独立管理**：点「+ 下载魔搭模型」可同时安装 **`Anima-Turbo v1.2`**、**`Anima-Turbo v1.1`** 或任意自定义魔搭仓库（下载第 2 个 Anima 模型时自动复用本地相同的 1.08 GB Qwen3 / LLMAdapter / 分词器，免重复下载！），也可点「+ 本地导入槽位」导入自转换的第三方模型包；
+   - **按模型管理多个分辨率编译文件**：每个模型独立隔离存储每个分辨率的 NPU 编译缓存（`cache/npu_slots/<modelId>/s<seqLen>/`），每个模型卡片内均清晰展示已编译的分辨率列表与占用空间，支持 **「+ 预编译分辨率」**、**单删某个分辨率编译文件**、**清空该模型缓存**、重命名、SHA-256 校验及独立删除模型；
+4. 切回 **「生图」**：
+   - 顶部支持 **一键切换当前模型**，分辨率下拉菜单自动用 **`⚡已编译`** 标出当前模型已预编译热缓存的分辨率；
    - **15 万词离线中英双语 Tag 自动补全 & 分类词典**：正/负向提示词输入框均支持输入一半英文（如 `silv` / `long_h`）、中文（如 `银发` / `水手服` / `初音未来`）或 `@` 画师名实时下拉联想，按 Anima 官方规范自动转空格并为画师补 `@` 前缀，权重括号 `(tag:1.2)` 内局部替换不破坏结构；支持 **11 大类快捷分类词典弹窗** 与 **导入自定义 CSV/TSV/GZ 词库**（合并或替换）；
-   - 支持 **单包零流量原地多分辨率切换**（`512×512`、`512×768`、`768×512`、`640×896`、`768×1024`、`1024×768`、`832×1216`、`1024×1024` 及 16 倍数自定义宽高；按 token 数独立缓存 NPU 编译结果，同面积横竖图共享 DiT 缓存，首次编译后秒切）；
+   - 支持 **单包零流量原地多分辨率切换**（`512×512`、`512×768`、`768×512`、`640×896`、`768×1024`、`1024×768`、`832×1216`、`1024×1024` 及 16 倍数自定义宽高；同面积横竖图共享 DiT 编译文件）；
    - 支持 **参数预设管理**（保存/载入/删除多个自定义预设，内置 3 个常用模板）；
    - 支持 **每次生成自动随机种子开关**；
    - 每次成图自动缓存到 **「已生成」** 历史画廊，支持 **大图预览、一键复用参数（覆盖当前提示词/分辨率/步数/CFG 并锁定原 Seed）、保存系统相册、分享与删除**。

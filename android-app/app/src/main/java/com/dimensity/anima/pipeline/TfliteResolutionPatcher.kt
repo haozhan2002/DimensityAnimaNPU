@@ -57,7 +57,8 @@ object TfliteResolutionPatcher {
         context: Context,
         pkg: AnimaModelPackage,
         width: Int,
-        height: Int
+        height: Int,
+        slotId: String = pkg.rootDir.name
     ): PatchedModelPaths {
         require(width % 16 == 0 && height % 16 == 0) {
             "宽高必须是 16 的倍数，当前为 ${width}x${height}"
@@ -81,13 +82,14 @@ object TfliteResolutionPatcher {
 
         val patchedVae = patchVaeFile(vaeFile, width, height)
 
-        // Create 0-byte per-token-count symlinks so LiteRT MediaTek NPU caches each token count
-        // independently (e.g. cache/anima_dit_seg_0_s1024 vs cache/anima_dit_seg_0_s1536)
-        val linkDir = File(context.filesDir, "npu_res_links").apply { mkdirs() }
+        // Create 0-byte per-slot, per-token-count symlinks so LiteRT MediaTek NPU cache keys
+        // are uniquely isolated per (slotId, seqLen)
+        val cleanSlot = slotId.lowercase().replace(Regex("[^a-z0-9_\\-]+"), "_").ifBlank { "default" }
+        val linkDir = File(context.filesDir, "npu_res_links/$cleanSlot").apply { mkdirs() }
         val segPaths = pkg.ditSegmentFiles.mapIndexed { idx, segFile ->
             ensureSymlinkOrFallback(
                 target = segFile,
-                linkFile = File(linkDir, "anima_dit_seg_${idx}_s${seqLen}.tflite")
+                linkFile = File(linkDir, "m_${cleanSlot}__anima_dit_seg_${idx}_s${seqLen}.tflite")
             )
         }
 

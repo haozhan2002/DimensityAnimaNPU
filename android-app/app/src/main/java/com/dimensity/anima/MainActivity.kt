@@ -8,11 +8,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -37,6 +39,9 @@ import com.dimensity.anima.databinding.ActivityMainBinding
 import com.dimensity.anima.download.ModelDownloadService
 import com.dimensity.anima.download.ModelDownloadState
 import com.dimensity.anima.download.ModelScopeRepository
+import com.dimensity.anima.models.CompiledResolutionCache
+import com.dimensity.anima.models.ModelLibraryRepository
+import com.dimensity.anima.models.ModelSlotInfo
 import com.dimensity.anima.npu.DeviceNpuInfo
 import com.dimensity.anima.npu.DimensityTier
 import com.dimensity.anima.npu.LiteRtNpuEngine
@@ -58,6 +63,8 @@ import com.dimensity.anima.tags.PromptTokenParser
 import com.dimensity.anima.tags.TagAutocompleteHelper
 import com.dimensity.anima.tags.TagBrowserDialog
 import com.dimensity.anima.tags.TagRepository
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.tabs.TabLayout
 import com.google.android.material.textfield.TextInputEditText
@@ -91,10 +98,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var historyAdapter: HistoryAdapter
     private lateinit var promptAutoHelper: TagAutocompleteHelper
     private lateinit var negAutoHelper: TagAutocompleteHelper
+    private var allModelSlots: List<ModelSlotInfo> = emptyList()
+    private var activeModelSlot: ModelSlotInfo? = null
     private var currentModelPkg: AnimaModelPackage? = null
     private var lastGeneratedBitmap: Bitmap? = null
     private var activeJob: Job? = null
-    private var pendingDownloadRepoId: String? = null
+    private var precompileJob: Job? = null
+    private var pendingDownloadRequest: Triple<String, String, String>? = null
     private var pendingCsvMergeMode: Boolean = true
     private var selectedWidth: Int = 512
     private var selectedHeight: Int = 512
@@ -110,9 +120,9 @@ class MainActivity : AppCompatActivity() {
     private val requestNotifPerm = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
-        val repo = pendingDownloadRepoId ?: return@registerForActivityResult
-        pendingDownloadRepoId = null
-        launchModelDownload(repo)
+        val req = pendingDownloadRequest ?: return@registerForActivityResult
+        pendingDownloadRequest = null
+        launchModelDownload(req.first, req.second, req.third)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -166,7 +176,7 @@ class MainActivity : AppCompatActivity() {
             }
             intent?.getBooleanExtra("auto_verify_manifest", false) == true -> {
                 binding.tabLayout.getTabAt(TAB_MODELS)?.select()
-                verifyModelsAgainstManifest()
+                activeModelSlot?.let { verifySlotAgainstManifest(it) }
             }
         }
     }
@@ -245,6 +255,7 @@ class MainActivity : AppCompatActivity() {
             uiPrefs.edit().putBoolean(KEY_RANDOM_SEED, isChecked).apply()
         }
 
+        binding.btnSelectActiveModel.setOnClickListener { showActiveModelPickerDialog() }
         setSelectedResolution(
             uiPrefs.getInt(KEY_SELECTED_W, 512),
             uiPrefs.getInt(KEY_SELECTED_H, 512),
@@ -297,6 +308,55 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateActiveModelButton() {
+        val slot = activeModelSlot
+        binding.btnSelectActiveModel.text = if (slot == null) {
+            "未安装模型（点击前往下载） ▾"
+        } else {
+            val statusSuffix = if (slot.pkg.isReadyForGeneration) {
+                val cnt = slot.compiledCaches.count { it.isComplete }
+                if (cnt > 0) " (${cnt}个已编译分辨率)" else " (已就绪)"
+            } else {
+                " (未完整)"
+            }
+            "${slot.meta.displayName}$statusSuffix ▾"
+        }
+        setSelectedResolution(selectedWidth, selectedHeight, persist = false)
+    }
+
+    private fun showActiveModelPickerDialog() {
+        val slots = allModelSlots
+        if (slots.isEmpty()) {
+            binding.tabLayout.getTabAt(TAB_MODELS)?.select()
+            Toast.makeText(this, "尚未安装模型，请先在「模型管理」添加或下载", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = (slots.map { s ->
+            val mark = if (s.isActive) "✓ " else ""
+            val state = if (s.pkg.isReadyForGeneration) {
+                "已编译 ${s.compiledCaches.count { it.isComplete }} 个分辨率"
+            } else {
+                "权重未完整"
+            }
+            "$mark${s.meta.displayName}  ($state)"
+        } + listOf("+ 前往「模型管理」添加或管理更多模型")).toTypedArray()
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("切换当前生图模型 (${slots.size} 个)")
+            .setItems(labels) { _, which ->
+                if (which < slots.size) {
+                    val chosen = slots[which]
+                    ModelLibraryRepository.setActiveSlotId(applicationContext, chosen.meta.slotId)
+                    refreshModelPackage()
+                    Toast.makeText(this, "已切换当前模型：${chosen.meta.displayName}", Toast.LENGTH_SHORT).show()
+                } else {
+                    binding.tabLayout.getTabAt(TAB_MODELS)?.select()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun setSelectedResolution(w: Int, h: Int, persist: Boolean = true) {
         selectedWidth = TfliteResolutionPatcher.alignDimension(w)
         selectedHeight = TfliteResolutionPatcher.alignDimension(h)
@@ -308,27 +368,33 @@ class MainActivity : AppCompatActivity() {
         }
         val matched = AnimaResolution.entries.find { it.width == selectedWidth && it.height == selectedHeight }
         val tokens = (selectedWidth / 16) * (selectedHeight / 16)
+        val compiledMark = if (activeModelSlot?.compiledSeqLens?.contains(tokens) == true) "⚡ " else ""
         binding.btnSelectResolution.text = if (matched != null) {
-            "${matched.label} ▾"
+            "$compiledMark${matched.label} ▾"
         } else {
-            "${selectedWidth}×${selectedHeight} (自定义 · $tokens tok) ▾"
+            "$compiledMark${selectedWidth}×${selectedHeight} (自定义 · $tokens tok) ▾"
         }
     }
 
     private fun showResolutionPickerDialog() {
         val presets = AnimaResolution.entries
-        val labels = (presets.map { it.label } + listOf("自定义宽高 (16的倍数 · 512~1216)")).toTypedArray()
+        val compiledSet = activeModelSlot?.compiledSeqLens ?: emptySet()
+        val labels = (presets.map { r ->
+            val tag = if (r.numTokens in compiledSet) " ⚡已编译" else ""
+            "${r.label}$tag"
+        } + listOf("自定义宽高 (16的倍数 · 512~1216)")).toTypedArray()
         MaterialAlertDialogBuilder(this)
-            .setTitle("选择分辨率（单包原地切换，零额外下载）")
+            .setTitle("选择分辨率（⚡ 表示当前模型已有编译缓存）")
             .setItems(labels) { _, which ->
                 if (which < presets.size) {
                     val r = presets[which]
                     setSelectedResolution(r.width, r.height)
-                    Toast.makeText(
-                        this,
-                        "已切换至 ${r.width}×${r.height}（首次使用该像素量会自动 NPU 编译并缓存，之后秒切）",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    val tip = if (r.numTokens in compiledSet) {
+                        "已切换至 ${r.width}×${r.height}（⚡ 命中当前模型编译缓存，直接热启动）"
+                    } else {
+                        "已切换至 ${r.width}×${r.height}（首次使用该像素量会自动 NPU 编译并缓存，之后秒切）"
+                    }
+                    Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
                 } else {
                     showCustomResolutionDialog()
                 }
@@ -714,6 +780,9 @@ class MainActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
             setTextIsSelectable(true)
             text = buildString {
+                if (record.modelName.isNotBlank()) {
+                    appendLine("模型: ${record.modelName}")
+                }
                 appendLine("分辨率: ${record.width}×${record.height} | 步数: ${record.steps} | CFG: ${record.cfgScale} | Seed: ${record.seed}")
                 appendLine("耗时: %.2f 秒 | 加速: %s".format(record.totalTimeMs / 1000.0, if (record.ditUsedNpu) "天玑 NPU" else "CPU"))
                 appendLine("\n正向提示词:\n${record.prompt}")
@@ -808,105 +877,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     // -------------------------------------------------------------------------
-    // ModelScope Model Manager Panel
+    // Multi-Model Library & Per-Model Resolution Compilation Manager Panel
     // -------------------------------------------------------------------------
     private fun setupModelManagerPanel() {
-        binding.etRepoId.setText(ModelScopeRepository.getSavedRepoId(applicationContext))
-
-        binding.btnResetRepoId.setOnClickListener {
-            val versions = arrayOf(
-                "Anima-Turbo v1.2 (最新推荐)\n${ModelScopeRepository.REPO_ANIMA_TURBO_V12}",
-                "Anima-Turbo v1.1 (经典版)\n${ModelScopeRepository.REPO_ANIMA_TURBO_V11}"
-            )
-            val repos = arrayOf(
-                ModelScopeRepository.REPO_ANIMA_TURBO_V12,
-                ModelScopeRepository.REPO_ANIMA_TURBO_V11
-            )
-            MaterialAlertDialogBuilder(this)
-                .setTitle("选择魔搭模型版本（增量更新自动跳过未变文件）")
-                .setItems(versions) { _, which ->
-                    val chosen = repos[which]
-                    binding.etRepoId.setText(chosen)
-                    ModelScopeRepository.saveRepoId(applicationContext, chosen)
-                    Toast.makeText(this, "已切换魔搭仓库: $chosen", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("取消", null)
-                .show()
-        }
-
         binding.btnRescanModels.setOnClickListener {
             refreshModelPackage()
-            Toast.makeText(this, "已重新扫描模型目录", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已重新扫描全部模型与编译缓存", Toast.LENGTH_SHORT).show()
         }
 
-        binding.btnCopyModelDir.setOnClickListener {
-            val dirPath = AnimaModelInspector.defaultModelDir(applicationContext).absolutePath
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("AnimaModelDir", dirPath))
-            Toast.makeText(this, "已复制模型路径: $dirPath", Toast.LENGTH_SHORT).show()
-        }
+        binding.btnAddModelScope.setOnClickListener { showAddModelScopeDialog() }
+        binding.btnAddLocalSlot.setOnClickListener { showCreateLocalSlotDialog() }
 
-        binding.btnStartDownload.setOnClickListener {
-            val repoId = binding.etRepoId.text?.toString()?.trim().orEmpty()
-                .ifBlank { ModelScopeRepository.DEFAULT_REPO_ID }
-            ModelScopeRepository.saveRepoId(applicationContext, repoId)
-
-            when (deviceInfo.tier) {
-                DimensityTier.DIMENSITY_9500, DimensityTier.DIMENSITY_9400_SERIES -> {
-                    requestNotifThenDownload(repoId)
-                }
-                DimensityTier.NON_MEDIATEK -> {
-                    MaterialAlertDialogBuilder(this)
-                        .setTitle("非联发科平台提醒")
-                        .setMessage(
-                            "当前设备识别为：${deviceInfo.brand} ${deviceInfo.model} (${deviceInfo.socModel})。\n\n" +
-                                "本软件专为联发科天玑 NPU 优化，非天玑芯片无法启用联发科 NPU 加速（将回退到 CPU，速度极慢）。是否仍要下载 4.66 GB 模型包？"
-                        )
-                        .setNegativeButton("取消", null)
-                        .setPositiveButton("仍然下载") { _, _ -> requestNotifThenDownload(repoId) }
-                        .show()
-                }
-                else -> {
-                    MaterialAlertDialogBuilder(this)
-                        .setTitle("天玑全系开放测试提醒")
-                        .setMessage(
-                            "当前芯片：${deviceInfo.tier.displayName} (${deviceInfo.tier.npuName})\n" +
-                                "支持状态：${deviceInfo.tier.supportLevel}\n\n" +
-                                "您的芯片位于 LiteRT MediaTek 兼容扩展范围内，但不同系统 ROM 的 Neuron 驱动版本存在差异。" +
-                                "建议先点击「零流量 NPU 压测」（仅跑内置 4MB 探针）确认 isNonCpuFullyAccelerated=true 后再下载 4.66 GB 大模型！"
-                        )
-                        .setNeutralButton("取消", null)
-                        .setNegativeButton("去跑 NPU 压测") { _, _ ->
-                            binding.tabLayout.getTabAt(TAB_BENCH)?.select()
-                            runNpuBenchmarks()
-                        }
-                        .setPositiveButton("直接下载") { _, _ -> requestNotifThenDownload(repoId) }
-                        .show()
-                }
-            }
-        }
-
-        binding.btnPauseDownload.setOnClickListener {
-            ModelDownloadService.pauseDownload(applicationContext)
-        }
-
-        binding.btnVerifyModels.setOnClickListener {
-            verifyModelsAgainstManifest()
-        }
-
-        binding.btnClearCache.setOnClickListener {
+        binding.btnClearLegacyCache.setOnClickListener {
             MaterialAlertDialogBuilder(this)
-                .setTitle("清理 NPU / GPU 编译缓存")
-                .setMessage("清理后可释放编译缓存空间，下次生图会自动重新编译（约多花 50 秒），模型权重本身不会被删除。")
+                .setTitle("清理旧版未分组缓存")
+                .setMessage("这将清理 v1.0–v1.3 遗留的旧版未分组编译缓存，不会影响当前多模型独立缓存与模型权重。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("确认清理") { _, _ ->
                     lifecycleScope.launch(Dispatchers.IO) {
-                        val freed = ModelScopeRepository.clearNpuAndGpuCaches(applicationContext)
+                        val freed = ModelLibraryRepository.clearLegacyUnscopedCaches(applicationContext)
                         withContext(Dispatchers.Main) {
                             refreshModelPackage()
                             Toast.makeText(
                                 this@MainActivity,
-                                "已释放缓存 ${ModelScopeRepository.formatBytes(freed)}",
+                                "已释放旧版缓存 ${ModelScopeRepository.formatBytes(freed)}",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -915,46 +909,175 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
 
-        binding.btnDeleteModels.setOnClickListener {
-            MaterialAlertDialogBuilder(this)
-                .setTitle("删除本地模型包")
-                .setMessage("确定要删除已下载的全部 Anima 模型文件（约 4.66 GB）吗？删除后需重新下载才能生图。")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("确认删除") { _, _ ->
-                    ModelDownloadService.pauseDownload(applicationContext)
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        val freed = ModelScopeRepository.deleteDownloadedModels(applicationContext)
-                        withContext(Dispatchers.Main) {
-                            refreshModelPackage()
-                            Toast.makeText(
-                                this@MainActivity,
-                                "已释放空间 ${ModelScopeRepository.formatBytes(freed)}",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
+        binding.btnCancelModelTask.setOnClickListener {
+            when {
+                precompileJob?.isActive == true -> {
+                    precompileJob?.cancel()
+                    Toast.makeText(this, "已取消分辨率预编译", Toast.LENGTH_SHORT).show()
                 }
-                .show()
+                ModelDownloadService.state.value is ModelDownloadState.Downloading ||
+                    ModelDownloadService.state.value is ModelDownloadState.FetchingManifest ||
+                    ModelDownloadService.state.value is ModelDownloadState.Verifying -> {
+                    ModelDownloadService.pauseDownload(applicationContext)
+                }
+                else -> {
+                    binding.cardModelTaskProgress.visibility = View.GONE
+                }
+            }
         }
     }
 
-    private fun requestNotifThenDownload(repoId: String) {
+    private fun showAddModelScopeDialog() {
+        val options = arrayOf(
+            "Anima-Turbo v1.2（最新官方推荐）\n${ModelScopeRepository.REPO_ANIMA_TURBO_V12}",
+            "Anima-Turbo v1.1（经典版 · 与 v1.2 共存，自动复用 1GB 文本/VAE）\n${ModelScopeRepository.REPO_ANIMA_TURBO_V11}",
+            "自定义魔搭仓库（输入任意 owner/repo 与显示名称）"
+        )
+        MaterialAlertDialogBuilder(this)
+            .setTitle("添加 / 下载魔搭模型（多模型独立共存）")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> confirmDeviceThenDownload(
+                        slotId = "anima_turbo_v1_2",
+                        displayName = "Anima-Turbo v1.2",
+                        repoId = ModelScopeRepository.REPO_ANIMA_TURBO_V12
+                    )
+                    1 -> confirmDeviceThenDownload(
+                        slotId = "anima_turbo_v1_1",
+                        displayName = "Anima-Turbo v1.1",
+                        repoId = ModelScopeRepository.REPO_ANIMA_TURBO_V11
+                    )
+                    else -> showCustomModelScopeInputDialog()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showCustomModelScopeInputDialog() {
+        val density = resources.displayMetrics.density
+        val pad = (18 * density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val nameLayout = TextInputLayout(this).apply { hint = "模型显示名称（如：Anima 自定义微调版）" }
+        val etName = TextInputEditText(this).apply { isSingleLine = true }
+        nameLayout.addView(etName)
+
+        val repoLayout = TextInputLayout(this).apply {
+            hint = "魔搭仓库 ID（owner/repo，须含 manifest.json）"
+            setPadding(0, (10 * density).toInt(), 0, 0)
+        }
+        val etRepo = TextInputEditText(this).apply {
+            isSingleLine = true
+            setText(ModelScopeRepository.DEFAULT_REPO_ID)
+        }
+        repoLayout.addView(etRepo)
+
+        container.addView(nameLayout)
+        container.addView(repoLayout)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("添加自定义魔搭模型")
+            .setMessage("系统将为该模型创建独立存储目录与独立 NPU 编译缓存，不会覆盖已有模型。")
+            .setView(container)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("开始下载") { _, _ ->
+                val repoId = etRepo.text?.toString()?.trim().orEmpty()
+                if (repoId.isBlank() || !repoId.contains('/')) {
+                    Toast.makeText(this, "请输入有效的魔搭仓库 ID (owner/repo)", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val name = etName.text?.toString()?.trim().orEmpty()
+                    .ifBlank { ModelLibraryRepository.defaultDisplayNameForRepo(repoId) }
+                val slotId = ModelLibraryRepository.deriveSlotIdFromRepo(repoId)
+                confirmDeviceThenDownload(slotId, name, repoId)
+            }
+            .show()
+    }
+
+    private fun showCreateLocalSlotDialog() {
+        val density = resources.displayMetrics.density
+        val pad = (18 * density).toInt()
+        val til = TextInputLayout(this).apply {
+            hint = "输入本地模型名称（如：Anima-自训模型）"
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val et = TextInputEditText(this).apply { isSingleLine = true }
+        til.addView(et)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("新建本地导入模型槽位")
+            .setMessage("将创建一个独立模型文件夹并自动复制路径，你可通过 USB 或文件管理器把自转换的 .tflite 权重包拷入该目录，然后点「刷新」即可使用与独立预编译多分辨率。")
+            .setView(til)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("创建并复制路径") { _, _ ->
+                val name = et.text?.toString()?.trim().orEmpty().ifBlank { "本地模型 ${allModelSlots.size + 1}" }
+                val slotId = ModelLibraryRepository.sanitizeSlotId("local_${name}_${System.currentTimeMillis() % 10000}")
+                val meta = ModelLibraryRepository.ensureSlot(applicationContext, slotId, name, "")
+                val dirPath = ModelLibraryRepository.slotDir(applicationContext, meta.slotId).absolutePath
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("AnimaSlotDir", dirPath))
+                refreshModelPackage()
+                Toast.makeText(this, "已创建槽位「$name」并复制路径：\n$dirPath", Toast.LENGTH_LONG).show()
+            }
+            .show()
+    }
+
+    private fun confirmDeviceThenDownload(slotId: String, displayName: String, repoId: String) {
+        ModelScopeRepository.saveRepoId(applicationContext, repoId)
+        when (deviceInfo.tier) {
+            DimensityTier.DIMENSITY_9500, DimensityTier.DIMENSITY_9400_SERIES -> {
+                requestNotifThenDownload(slotId, displayName, repoId)
+            }
+            DimensityTier.NON_MEDIATEK -> {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("非联发科平台提醒")
+                    .setMessage(
+                        "当前设备识别为：${deviceInfo.brand} ${deviceInfo.model} (${deviceInfo.socModel})。\n\n" +
+                            "本软件专为联发科天玑 NPU 优化，非天玑芯片无法启用联发科 NPU 加速（将回退到 CPU，速度极慢）。是否仍要下载模型「$displayName」？"
+                    )
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("仍然下载") { _, _ -> requestNotifThenDownload(slotId, displayName, repoId) }
+                    .show()
+            }
+            else -> {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("天玑全系开放测试提醒")
+                    .setMessage(
+                        "当前芯片：${deviceInfo.tier.displayName} (${deviceInfo.tier.npuName})\n" +
+                            "支持状态：${deviceInfo.tier.supportLevel}\n\n" +
+                            "建议先点击「零流量 NPU 压测」（仅跑内置 4MB 探针）确认 isNonCpuFullyAccelerated=true 后再下载大模型！"
+                    )
+                    .setNeutralButton("取消", null)
+                    .setNegativeButton("去跑 NPU 压测") { _, _ ->
+                        binding.tabLayout.getTabAt(TAB_BENCH)?.select()
+                        runNpuBenchmarks()
+                    }
+                    .setPositiveButton("直接下载") { _, _ -> requestNotifThenDownload(slotId, displayName, repoId) }
+                    .show()
+            }
+        }
+    }
+
+    private fun requestNotifThenDownload(slotId: String, displayName: String, repoId: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                pendingDownloadRepoId = repoId
+                pendingDownloadRequest = Triple(slotId, displayName, repoId)
                 requestNotifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
                 return
             }
         }
-        launchModelDownload(repoId)
+        launchModelDownload(slotId, displayName, repoId)
     }
 
-    private fun launchModelDownload(repoId: String) {
-        ModelDownloadService.startDownload(applicationContext, repoId)
+    private fun launchModelDownload(slotId: String, displayName: String, repoId: String) {
+        ModelDownloadService.startDownload(applicationContext, repoId, slotId, displayName)
     }
 
     private fun observeDownloadState() {
@@ -968,97 +1091,225 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderDownloadState(state: ModelDownloadState) {
+        if (precompileJob?.isActive == true && state is ModelDownloadState.Idle) return
         when (state) {
             is ModelDownloadState.Idle -> {
-                binding.btnStartDownload.isEnabled = true
-                binding.btnPauseDownload.isEnabled = false
-                binding.progressDownload.visibility = View.GONE
+                binding.cardModelTaskProgress.visibility = View.GONE
             }
             is ModelDownloadState.FetchingManifest -> {
-                binding.btnStartDownload.isEnabled = false
-                binding.btnPauseDownload.isEnabled = true
-                binding.progressDownload.visibility = View.VISIBLE
+                binding.cardModelTaskProgress.visibility = View.VISIBLE
+                binding.btnCancelModelTask.text = "取消"
+                binding.btnCancelModelTask.isEnabled = true
+                binding.tvTaskTitle.text = "正在连接魔搭 · ${state.displayName}"
                 binding.progressDownload.isIndeterminate = true
-                binding.tvDownloadStatus.text = "正在连接魔搭拉取 manifest.json (${state.repoId})..."
+                binding.tvDownloadStatus.text = "拉取 manifest.json (${state.repoId})..."
             }
             is ModelDownloadState.Downloading -> {
-                binding.btnStartDownload.isEnabled = false
-                binding.btnPauseDownload.isEnabled = true
-                binding.progressDownload.visibility = View.VISIBLE
-                binding.progressDownload.isIndeterminate = false
+                binding.cardModelTaskProgress.visibility = View.VISIBLE
+                binding.btnCancelModelTask.text = "暂停"
+                binding.btnCancelModelTask.isEnabled = true
                 val pct = ((state.downloadedBytes * 100L) / state.totalBytes.coerceAtLeast(1L)).toInt()
+                binding.tvTaskTitle.text = "正在下载：${state.displayName} ($pct%)"
+                binding.progressDownload.isIndeterminate = false
                 binding.progressDownload.progress = pct
                 binding.tvDownloadStatus.text = buildString {
-                    appendLine("下载中 ($pct%) · ${ModelScopeRepository.formatBytes(state.speedBytesPerSec)}/s")
-                    appendLine(
-                        "总进度: ${ModelScopeRepository.formatBytes(state.downloadedBytes)} / " +
-                            ModelScopeRepository.formatBytes(state.totalBytes)
-                    )
+                    appendLine("速率 ${ModelScopeRepository.formatBytes(state.speedBytesPerSec)}/s · ${ModelScopeRepository.formatBytes(state.downloadedBytes)} / ${ModelScopeRepository.formatBytes(state.totalBytes)}")
                     append("当前 (${state.fileIndex}/${state.totalFiles}): ${state.currentFileName}")
                 }
             }
             is ModelDownloadState.Verifying -> {
-                binding.btnStartDownload.isEnabled = false
-                binding.btnPauseDownload.isEnabled = true
-                binding.progressDownload.visibility = View.VISIBLE
-                binding.progressDownload.isIndeterminate = false
+                binding.cardModelTaskProgress.visibility = View.VISIBLE
+                binding.btnCancelModelTask.text = "暂停"
+                binding.btnCancelModelTask.isEnabled = true
                 val pct = ((state.downloadedBytes * 100L) / state.totalBytes.coerceAtLeast(1L)).toInt()
+                binding.tvTaskTitle.text = "校验 / 复用本地共享文件：${state.displayName}"
+                binding.progressDownload.isIndeterminate = false
                 binding.progressDownload.progress = pct
                 binding.tvDownloadStatus.text =
-                    "正在校验 SHA-256 (${state.fileIndex}/${state.totalFiles}): ${state.currentFileName}..."
+                    "(${state.fileIndex}/${state.totalFiles}) ${state.currentFileName}（跨模型相同文件自动免重下）..."
             }
             is ModelDownloadState.Paused -> {
-                binding.btnStartDownload.isEnabled = true
-                binding.btnPauseDownload.isEnabled = false
-                binding.progressDownload.visibility = View.VISIBLE
-                binding.progressDownload.isIndeterminate = false
+                binding.cardModelTaskProgress.visibility = View.VISIBLE
+                binding.btnCancelModelTask.text = "已暂停"
+                binding.btnCancelModelTask.isEnabled = false
                 val pct = if (state.totalBytes > 0L) ((state.downloadedBytes * 100L) / state.totalBytes).toInt() else 0
+                binding.tvTaskTitle.text = "已暂停下载：${state.displayName}"
+                binding.progressDownload.isIndeterminate = false
                 binding.progressDownload.progress = pct
                 binding.tvDownloadStatus.text =
-                    "已暂停（已保留断点 ${ModelScopeRepository.formatBytes(state.downloadedBytes)} / " +
-                        "${ModelScopeRepository.formatBytes(state.totalBytes)}，再次点击即可续传）"
+                    "已保留断点 ${ModelScopeRepository.formatBytes(state.downloadedBytes)} / ${ModelScopeRepository.formatBytes(state.totalBytes)}，可在对应模型卡片点「校验/续传」继续。"
                 refreshModelPackage()
             }
             is ModelDownloadState.Completed -> {
-                binding.btnStartDownload.isEnabled = true
-                binding.btnPauseDownload.isEnabled = false
-                binding.progressDownload.visibility = View.VISIBLE
+                binding.cardModelTaskProgress.visibility = View.VISIBLE
+                binding.btnCancelModelTask.text = "完成"
+                binding.btnCancelModelTask.isEnabled = false
+                binding.tvTaskTitle.text = "下载完成：${state.displayName}"
                 binding.progressDownload.isIndeterminate = false
                 binding.progressDownload.progress = 100
                 binding.tvDownloadStatus.text =
-                    "全部下载并校验完成 (${ModelScopeRepository.formatBytes(state.totalBytes)})！现在可以切回「生图」开始出图。"
+                    "全部权重 (${ModelScopeRepository.formatBytes(state.totalBytes)}) 已就绪，可切换使用或为该模型预编译多个分辨率！"
                 refreshModelPackage()
             }
             is ModelDownloadState.Failed -> {
-                binding.btnStartDownload.isEnabled = true
-                binding.btnPauseDownload.isEnabled = false
-                binding.progressDownload.visibility = View.GONE
-                binding.tvDownloadStatus.text = "下载失败: ${state.message}"
+                binding.cardModelTaskProgress.visibility = View.VISIBLE
+                binding.btnCancelModelTask.text = "关闭"
+                binding.btnCancelModelTask.isEnabled = true
+                binding.tvTaskTitle.text = "下载中断：${state.displayName}"
+                binding.progressDownload.isIndeterminate = false
+                binding.progressDownload.progress = 0
+                binding.tvDownloadStatus.text = "失败原因: ${state.message}"
                 refreshModelPackage()
             }
         }
     }
 
-    private fun verifyModelsAgainstManifest() {
-        val repoId = binding.etRepoId.text?.toString()?.trim().orEmpty()
-            .ifBlank { ModelScopeRepository.DEFAULT_REPO_ID }
-        binding.btnVerifyModels.isEnabled = false
-        binding.tvDownloadStatus.text = "正在恢复默认 512×512 头部并拉取魔搭 manifest.json 校验 SHA-256..."
+    private fun showPrecompileResolutionPicker(slot: ModelSlotInfo) {
+        if (!slot.pkg.isReadyForGeneration) {
+            Toast.makeText(this, "该模型权重尚未完整，请先完成下载", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (activeJob?.isActive == true || precompileJob?.isActive == true) {
+            Toast.makeText(this, "当前已有生图或编译任务正在运行，请等待完成后再试", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val presets = AnimaResolution.entries
+        val compiledSet = slot.compiledSeqLens
+        val labels = (presets.map { r ->
+            val mark = if (r.numTokens in compiledSet) " ⚡已编译(重编)" else " · 需编译(~3.4GB)"
+            "${r.label}$mark"
+        } + listOf("自定义分辨率 (16的倍数 · 512~1216)")).toTypedArray()
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("为「${slot.meta.displayName}」预编译 NPU 分辨率")
+            .setItems(labels) { _, which ->
+                if (which < presets.size) {
+                    val r = presets[which]
+                    startPrecompileResolution(slot, r.width, r.height)
+                } else {
+                    showCustomPrecompileDialog(slot)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showCustomPrecompileDialog(slot: ModelSlotInfo) {
+        val density = resources.displayMetrics.density
+        val pad = (18 * density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val wLayout = TextInputLayout(this).apply { hint = "宽度 Width (512~1216，16倍数)" }
+        val etW = TextInputEditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText("640")
+        }
+        wLayout.addView(etW)
+
+        val hLayout = TextInputLayout(this).apply {
+            hint = "高度 Height (512~1216，16倍数)"
+            setPadding(0, (8 * density).toInt(), 0, 0)
+        }
+        val etH = TextInputEditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText("896")
+        }
+        hLayout.addView(etH)
+        container.addView(wLayout)
+        container.addView(hLayout)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("自定义预编译分辨率 · ${slot.meta.displayName}")
+            .setView(container)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("开始 NPU 预编译") { _, _ ->
+                val w = TfliteResolutionPatcher.alignDimension(etW.text?.toString()?.toIntOrNull() ?: 640)
+                val h = TfliteResolutionPatcher.alignDimension(etH.text?.toString()?.toIntOrNull() ?: 896)
+                startPrecompileResolution(slot, w, h)
+            }
+            .show()
+    }
+
+    private fun startPrecompileResolution(slot: ModelSlotInfo, width: Int, height: Int) {
+        binding.cardModelTaskProgress.visibility = View.VISIBLE
+        binding.tvTaskTitle.text = "NPU 预编译：${slot.meta.displayName} (${width}×${height})"
+        binding.btnCancelModelTask.text = "取消编译"
+        binding.btnCancelModelTask.isEnabled = true
+        binding.progressDownload.isIndeterminate = false
+        binding.progressDownload.progress = 0
+        binding.tvDownloadStatus.text = "准备逐段在天玑 NPU 上编译并落盘（顺序低内存模式，防闪退）..."
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        precompileJob = lifecycleScope.launch {
+            try {
+                val pipeline = AnimaPipeline(applicationContext, npuEngine)
+                val res = withContext(Dispatchers.Default) {
+                    pipeline.precompileResolution(
+                        slotId = slot.meta.slotId,
+                        pkg = slot.pkg,
+                        width = width,
+                        height = height,
+                        strictNpuOnly = binding.swStrictNpu.isChecked
+                    ) { cur, total, detail ->
+                        val pct = if (total > 0) (cur * 100) / total else 0
+                        runOnUiThread {
+                            binding.progressDownload.progress = pct
+                            binding.tvDownloadStatus.text = detail
+                        }
+                    }
+                }
+                binding.tvTaskTitle.text = "预编译完成：${slot.meta.displayName} (${res.width}×${res.height})"
+                binding.progressDownload.progress = 100
+                binding.btnCancelModelTask.isEnabled = false
+                binding.tvDownloadStatus.text =
+                    "已完成 ${res.compiledSegments}/${res.totalSegments} 段 NPU 预编译（耗时 %.1f 秒，占用 %s，NPU全下沉=%s）"
+                        .format(res.totalTimeMs / 1000.0, ModelScopeRepository.formatBytes(res.cacheSizeBytes), res.allNpuAccelerated)
+                refreshModelPackage()
+            } catch (t: Throwable) {
+                binding.tvTaskTitle.text = "预编译中断：${slot.meta.displayName}"
+                binding.tvDownloadStatus.text = "${t.javaClass.simpleName}: ${t.message}"
+                refreshModelPackage()
+            } finally {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                precompileJob = null
+            }
+        }
+    }
+
+    private fun verifySlotAgainstManifest(slot: ModelSlotInfo) {
+        val repoId = slot.meta.repoId
+        if (repoId.isBlank()) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("本地模型组件详情 · ${slot.meta.displayName}")
+                .setMessage(slot.pkg.summary())
+                .setPositiveButton("知道了", null)
+                .show()
+            return
+        }
+        binding.cardModelTaskProgress.visibility = View.VISIBLE
+        binding.tvTaskTitle.text = "SHA-256 完整性校验：${slot.meta.displayName}"
+        binding.btnCancelModelTask.isEnabled = false
+        binding.progressDownload.isIndeterminate = true
+        binding.tvDownloadStatus.text = "正在恢复默认 512×512 头部并拉取魔搭 manifest.json..."
+
         lifecycleScope.launch {
             val report = withContext(Dispatchers.IO) {
                 runCatching {
-                    val destDir = AnimaModelInspector.defaultModelDir(applicationContext)
-                    // Restore in-place patched headers back to canonical 512x512 before SHA-256 comparison
-                    runCatching { TfliteResolutionPatcher.restoreDefault512(AnimaModelInspector.inspect(destDir)) }
+                    runCatching { TfliteResolutionPatcher.restoreDefault512(slot.pkg) }
                     val manifest = ModelScopeRepository.fetchManifest(repoId)
                     var okCount = 0
                     val badList = mutableListOf<String>()
                     for ((idx, spec) in manifest.files.withIndex()) {
+                        val pct = ((idx + 1) * 100) / manifest.files.size.coerceAtLeast(1)
                         withContext(Dispatchers.Main) {
+                            binding.progressDownload.isIndeterminate = false
+                            binding.progressDownload.progress = pct
                             binding.tvDownloadStatus.text =
                                 "校验中 (${idx + 1}/${manifest.files.size}): ${spec.localName}..."
                         }
-                        val f = File(destDir, spec.localName)
+                        val f = File(slot.rootDir, spec.localName)
                         if (!f.isFile || f.length() != spec.size) {
                             badList.add("${spec.localName} (缺失或大小不符)")
                             continue
@@ -1080,10 +1331,160 @@ class MainActivity : AppCompatActivity() {
                     "校验失败: ${e.javaClass.simpleName}: ${e.message}"
                 }
             }
+            binding.progressDownload.isIndeterminate = false
             binding.tvDownloadStatus.text = report
-            binding.btnVerifyModels.isEnabled = true
             Log.i(TAG, "=== AUTO_VERIFY_FINISHED === $report")
         }
+    }
+
+    private fun showSlotMoreMenu(slot: ModelSlotInfo) {
+        val actions = arrayOf(
+            "重命名模型",
+            "复制该模型权重目录路径",
+            "从魔搭续传 / 更新权重",
+            "查看详细组件清单",
+            "删除该模型及全部编译缓存"
+        )
+        MaterialAlertDialogBuilder(this)
+            .setTitle("${slot.meta.displayName} · 更多操作")
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> showRenameSlotDialog(slot)
+                    1 -> {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("AnimaSlotDir", slot.rootDir.absolutePath))
+                        Toast.makeText(this, "已复制目录：${slot.rootDir.absolutePath}", Toast.LENGTH_SHORT).show()
+                    }
+                    2 -> {
+                        val repo = slot.meta.repoId.ifBlank { ModelScopeRepository.DEFAULT_REPO_ID }
+                        confirmDeviceThenDownload(slot.meta.slotId, slot.meta.displayName, repo)
+                    }
+                    3 -> {
+                        val detail = buildString {
+                            append(slot.pkg.summary())
+                            if (!slot.pkg.isReadyForGeneration) {
+                                appendLine("\n缺少核心文件:")
+                                slot.pkg.missingComponents.forEach { appendLine("  - $it") }
+                            }
+                        }
+                        MaterialAlertDialogBuilder(this)
+                            .setTitle("组件详情 · ${slot.meta.displayName}")
+                            .setMessage(detail)
+                            .setPositiveButton("关闭", null)
+                            .show()
+                    }
+                    4 -> confirmDeleteSlot(slot)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showRenameSlotDialog(slot: ModelSlotInfo) {
+        val pad = (18 * resources.displayMetrics.density).toInt()
+        val til = TextInputLayout(this).apply {
+            hint = "新的模型显示名称"
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val et = TextInputEditText(this).apply {
+            isSingleLine = true
+            setText(slot.meta.displayName)
+            selectAll()
+        }
+        til.addView(et)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("重命名模型")
+            .setView(til)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存") { _, _ ->
+                val newName = et.text?.toString()?.trim().orEmpty()
+                if (newName.isNotBlank()) {
+                    ModelLibraryRepository.renameSlot(applicationContext, slot.meta.slotId, newName)
+                    refreshModelPackage()
+                }
+            }
+            .show()
+    }
+
+    private fun confirmDeleteCompiledResolution(slot: ModelSlotInfo, cache: CompiledResolutionCache) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("删除该分辨率编译文件")
+            .setMessage(
+                "确定删除「${slot.meta.displayName}」的 ${cache.resolutionLabel()} (s${cache.seqLen}) NPU 编译文件吗？\n\n" +
+                    "将释放 ${ModelScopeRepository.formatBytes(cache.sizeBytes)} 空间，模型权重和其他分辨率编译文件不受影响。"
+            )
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认删除") { _, _ ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val freed = ModelLibraryRepository.deleteCompiledResolutionCache(
+                        applicationContext,
+                        slot.meta.slotId,
+                        cache.seqLen
+                    )
+                    withContext(Dispatchers.Main) {
+                        refreshModelPackage()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "已删除 ${cache.resolutionLabel()} 编译文件，释放 ${ModelScopeRepository.formatBytes(freed)}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun confirmClearSlotCaches(slot: ModelSlotInfo) {
+        if (slot.totalCacheBytes <= 0L) {
+            Toast.makeText(this, "该模型当前没有可清理的编译缓存", Toast.LENGTH_SHORT).show()
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("清空「${slot.meta.displayName}」编译缓存")
+            .setMessage(
+                "确定清理该模型名下全部 ${slot.compiledCaches.size} 个分辨率的 NPU/GPU 编译文件（共 ${ModelScopeRepository.formatBytes(slot.totalCacheBytes)}）吗？\n" +
+                    "模型权重本身和其他模型的编译文件不会被删除。"
+            )
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认清空") { _, _ ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val freed = ModelLibraryRepository.clearAllCachesForSlot(applicationContext, slot.meta.slotId)
+                    withContext(Dispatchers.Main) {
+                        refreshModelPackage()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "已释放 ${ModelScopeRepository.formatBytes(freed)}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun confirmDeleteSlot(slot: ModelSlotInfo) {
+        val total = slot.weightsSizeBytes + slot.totalCacheBytes
+        MaterialAlertDialogBuilder(this)
+            .setTitle("删除模型「${slot.meta.displayName}」")
+            .setMessage(
+                "确定彻底删除该模型的全部权重文件（${ModelScopeRepository.formatBytes(slot.weightsSizeBytes)}）及其全部 ${slot.compiledCaches.size} 个分辨率编译缓存（${ModelScopeRepository.formatBytes(slot.totalCacheBytes)}）吗？\n\n" +
+                    "共释放 ${ModelScopeRepository.formatBytes(total)}，其他已安装模型不受影响。"
+            )
+            .setNegativeButton("取消", null)
+            .setPositiveButton("彻底删除") { _, _ ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val freed = ModelLibraryRepository.deleteSlotCompletely(applicationContext, slot.meta.slotId)
+                    withContext(Dispatchers.Main) {
+                        refreshModelPackage()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "已删除「${slot.meta.displayName}」，释放 ${ModelScopeRepository.formatBytes(freed)}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+            .show()
     }
 
     private fun setupBenchPanel() {
@@ -1096,25 +1497,138 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshModelPackage() {
-        val dir = AnimaModelInspector.defaultModelDir(applicationContext)
-        val pkg = AnimaModelInspector.inspect(dir)
-        currentModelPkg = pkg
-        val modelBytes = ModelScopeRepository.getDirectorySizeBytes(dir)
-        val cacheBytes = ModelScopeRepository.getNpuAndGpuCacheBytes(applicationContext)
-        val freeBytes = ModelScopeRepository.getAvailableStorageBytes(applicationContext)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val slots = ModelLibraryRepository.listSlots(applicationContext)
+            val active = slots.firstOrNull { it.isActive } ?: slots.firstOrNull()
+            val legacyBytes = ModelLibraryRepository.getLegacyUnscopedCacheBytes(applicationContext)
+            val freeBytes = ModelScopeRepository.getAvailableStorageBytes(applicationContext)
 
-        binding.cardMissingModel.visibility = if (pkg.isReadyForGeneration) View.GONE else View.VISIBLE
-        binding.tvModelStatus.text = buildString {
-            append(pkg.summary())
-            appendLine(
-                "存储占用: 模型 ${ModelScopeRepository.formatBytes(modelBytes)} | " +
-                    "NPU/GPU 缓存 ${ModelScopeRepository.formatBytes(cacheBytes)} | " +
-                    "手机剩余 ${ModelScopeRepository.formatBytes(freeBytes)}"
-            )
-            if (!pkg.isReadyForGeneration) {
-                appendLine("\n缺少核心文件:")
-                pkg.missingComponents.forEach { appendLine("  - $it") }
+            withContext(Dispatchers.Main) {
+                allModelSlots = slots
+                activeModelSlot = active
+                currentModelPkg = active?.pkg
+
+                val anyReady = active?.pkg?.isReadyForGeneration == true
+                binding.cardMissingModel.visibility = if (anyReady) View.GONE else View.VISIBLE
+                updateActiveModelButton()
+
+                val totalWeights = slots.sumOf { it.weightsSizeBytes }
+                val totalCaches = slots.sumOf { it.totalCacheBytes }
+                val totalCompiledCount = slots.sumOf { it.compiledCaches.size }
+                binding.tvStorageSummary.text =
+                    "已管理 ${slots.size} 个模型 · 权重 ${ModelScopeRepository.formatBytes(totalWeights)} · " +
+                        "编译文件($totalCompiledCount 个) ${ModelScopeRepository.formatBytes(totalCaches)} · " +
+                        "手机剩余 ${ModelScopeRepository.formatBytes(freeBytes)}"
+
+                binding.tabLayout.getTabAt(TAB_MODELS)?.text =
+                    if (slots.isEmpty()) getString(R.string.tab_model_mgr) else "模型(${slots.size})"
+
+                if (legacyBytes > 1024L * 1024L) {
+                    binding.llLegacyCacheBanner.visibility = View.VISIBLE
+                    binding.tvLegacyCacheInfo.text =
+                        "检测到旧版未分组 NPU 缓存：${ModelScopeRepository.formatBytes(legacyBytes)}"
+                } else {
+                    binding.llLegacyCacheBanner.visibility = View.GONE
+                }
+
+                renderModelSlotsList(slots)
             }
+        }
+    }
+
+    private fun renderModelSlotsList(slots: List<ModelSlotInfo>) {
+        val container = binding.llModelSlotsContainer
+        container.removeAllViews()
+        binding.tvNoModelsHint.visibility = if (slots.isEmpty()) View.VISIBLE else View.GONE
+
+        val inflater = LayoutInflater.from(this)
+        val density = resources.displayMetrics.density
+
+        for (slot in slots) {
+            val cardView = inflater.inflate(R.layout.item_model_slot, container, false)
+            val card = cardView.findViewById<MaterialCardView>(R.id.cardModelSlot)
+            val tvName = cardView.findViewById<TextView>(R.id.tvSlotName)
+            val tvBadge = cardView.findViewById<TextView>(R.id.tvSlotBadge)
+            val tvMeta = cardView.findViewById<TextView>(R.id.tvSlotMeta)
+            val btnSelect = cardView.findViewById<MaterialButton>(R.id.btnSelectSlot)
+            val tvCacheHeader = cardView.findViewById<TextView>(R.id.tvSlotCacheHeader)
+            val btnPrecompile = cardView.findViewById<MaterialButton>(R.id.btnPrecompileRes)
+            val llResList = cardView.findViewById<LinearLayout>(R.id.llCompiledResList)
+            val tvNoRes = cardView.findViewById<TextView>(R.id.tvNoCompiledRes)
+            val btnDlOrVerify = cardView.findViewById<MaterialButton>(R.id.btnSlotDownloadOrVerify)
+            val btnClearCache = cardView.findViewById<MaterialButton>(R.id.btnSlotClearCache)
+            val btnMore = cardView.findViewById<MaterialButton>(R.id.btnSlotMore)
+
+            tvName.text = slot.meta.displayName
+            card.strokeColor = ContextCompat.getColor(
+                this,
+                if (slot.isActive) R.color.accent_cyan else R.color.stroke_subtle
+            )
+
+            val (badgeText, badgeColor) = when {
+                slot.isActive && slot.pkg.isReadyForGeneration -> "使用中" to R.color.accent_cyan
+                slot.pkg.isReadyForGeneration -> "已就绪" to R.color.accent_green
+                else -> "未完整" to R.color.accent_amber
+            }
+            tvBadge.text = badgeText
+            tvBadge.background = GradientDrawable().apply {
+                cornerRadius = density * 5f
+                setColor(ContextCompat.getColor(this@MainActivity, badgeColor))
+            }
+
+            val repoDesc = slot.meta.repoId.ifBlank { "本地导入模型 (${slot.meta.slotId})" }
+            tvMeta.text = "$repoDesc\n权重 ${ModelScopeRepository.formatBytes(slot.weightsSizeBytes)} · " +
+                "DiT ${slot.pkg.ditSegmentFiles.size}段 · 缓存 ${ModelScopeRepository.formatBytes(slot.totalCacheBytes)}"
+
+            if (slot.isActive) {
+                btnSelect.text = "✓ 当前模型"
+                btnSelect.isEnabled = false
+            } else {
+                btnSelect.text = "设为当前"
+                btnSelect.isEnabled = true
+                btnSelect.setOnClickListener {
+                    ModelLibraryRepository.setActiveSlotId(applicationContext, slot.meta.slotId)
+                    refreshModelPackage()
+                    Toast.makeText(this, "已切换当前模型：${slot.meta.displayName}", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            // Render per-resolution compiled files inside this model card
+            val caches = slot.compiledCaches
+            tvCacheHeader.text = "NPU 分辨率编译文件 (${caches.size} 个 · ${ModelScopeRepository.formatBytes(slot.totalNpuCacheBytes)})"
+            btnPrecompile.isEnabled = slot.pkg.isReadyForGeneration
+            btnPrecompile.setOnClickListener { showPrecompileResolutionPicker(slot) }
+
+            llResList.removeAllViews()
+            tvNoRes.visibility = if (caches.isEmpty()) View.VISIBLE else View.GONE
+            for (c in caches) {
+                val row = inflater.inflate(R.layout.item_compiled_res_row, llResList, false)
+                val tvTitle = row.findViewById<TextView>(R.id.tvResTitle)
+                val tvSub = row.findViewById<TextView>(R.id.tvResSub)
+                val btnDel = row.findViewById<MaterialButton>(R.id.btnDeleteResCache)
+
+                val icon = if (c.isComplete) "⚡" else "⚠"
+                tvTitle.text = "$icon ${c.resolutionLabel()} (s${c.seqLen})"
+                val statusStr = if (c.isComplete) "${c.compiledSegments}/${c.totalSegments} 段已编译" else "编译未完整 (${c.compiledSegments}/${c.totalSegments})"
+                tvSub.text = "$statusStr · 占用 ${ModelScopeRepository.formatBytes(c.sizeBytes)}"
+                btnDel.setOnClickListener { confirmDeleteCompiledResolution(slot, c) }
+                llResList.addView(row)
+            }
+
+            if (!slot.pkg.isReadyForGeneration && slot.meta.repoId.isNotBlank()) {
+                btnDlOrVerify.text = "继续下载"
+                btnDlOrVerify.setOnClickListener {
+                    confirmDeviceThenDownload(slot.meta.slotId, slot.meta.displayName, slot.meta.repoId)
+                }
+            } else {
+                btnDlOrVerify.text = if (slot.meta.repoId.isNotBlank()) "校验 SHA-256" else "组件详情"
+                btnDlOrVerify.setOnClickListener { verifySlotAgainstManifest(slot) }
+            }
+
+            btnClearCache.setOnClickListener { confirmClearSlotCaches(slot) }
+            btnMore.setOnClickListener { showSlotMoreMenu(slot) }
+
+            container.addView(cardView)
         }
     }
 
@@ -1174,15 +1688,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startAnimaGeneration(forceFixedSeed: Boolean = false) {
-        refreshModelPackage()
-        val pkg = currentModelPkg
-        if (pkg == null || !pkg.isReadyForGeneration) {
+        val slot = activeModelSlot ?: ModelLibraryRepository.getActiveSlot(applicationContext)
+        val pkg = slot?.pkg
+        if (slot == null || pkg == null || !pkg.isReadyForGeneration) {
             MaterialAlertDialogBuilder(this)
-                .setTitle("未检测到模型包")
-                .setMessage("请先前往「模型管理」从魔搭一键下载 Anima-Turbo 模型包（4.66 GB）。")
+                .setTitle("未检测到已就绪模型")
+                .setMessage("请先前往「模型管理」下载或切换到一个已就绪的 Anima 模型包。")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("前往下载") { _, _ -> binding.tabLayout.getTabAt(TAB_MODELS)?.select() }
+                .setPositiveButton("前往模型管理") { _, _ -> binding.tabLayout.getTabAt(TAB_MODELS)?.select() }
                 .show()
+            return
+        }
+        if (precompileJob?.isActive == true) {
+            Toast.makeText(this, "当前正在预编译分辨率缓存，请等待完成或先取消", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -1213,14 +1731,15 @@ class MainActivity : AppCompatActivity() {
         binding.btnShareImage.isEnabled = false
         binding.progressGen.visibility = View.VISIBLE
         binding.progressGen.progress = 0
-        binding.tvGenLog.text = "正在启动 Anima-Turbo 天玑 NPU 推理管线 (${selectedWidth}×${selectedHeight} · Seed=$seed)..."
+        binding.tvGenLog.text =
+            "正在启动「${slot.meta.displayName}」天玑 NPU 管线 (${selectedWidth}×${selectedHeight} · Seed=$seed)..."
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         activeJob = lifecycleScope.launch {
             try {
                 val pipeline = AnimaPipeline(applicationContext, npuEngine)
                 val result = withContext(Dispatchers.Default) {
-                    pipeline.generate(pkg, params) { prog ->
+                    pipeline.generate(pkg, params, slotId = slot.meta.slotId) { prog ->
                         val pct = if (prog.totalSteps > 0) (prog.currentStep * 100) / prog.totalSteps else 0
                         runOnUiThread {
                             binding.progressGen.progress = pct
@@ -1248,10 +1767,12 @@ class MainActivity : AppCompatActivity() {
                         width = result.width,
                         height = result.height,
                         totalTimeMs = result.totalTimeMs,
-                        ditUsedNpu = result.ditUsedNpu
+                        ditUsedNpu = result.ditUsedNpu,
+                        modelName = slot.meta.displayName
                     )
                 }
                 refreshHistoryList()
+                refreshModelPackage()
                 Log.i(TAG, "=== AUTO_GENERATE_FINISHED path=${outPng.absolutePath} totalMs=${result.totalTimeMs} ===")
             } catch (t: Throwable) {
                 val msg = "生成中断或失败: ${t.javaClass.simpleName}: ${t.message}"
@@ -1269,6 +1790,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         activeJob?.cancel()
+        precompileJob?.cancel()
         npuEngine.close()
     }
 }

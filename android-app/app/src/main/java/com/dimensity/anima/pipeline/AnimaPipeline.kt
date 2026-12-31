@@ -4,12 +4,27 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Log
+import com.dimensity.anima.download.ModelScopeRepository
+import com.dimensity.anima.models.ModelLibraryRepository
 import com.dimensity.anima.npu.ExecutionMode
 import com.dimensity.anima.npu.LiteRtNpuEngine
 import com.dimensity.anima.npu.LoadedModelSession
 import kotlinx.coroutines.ensureActive
+import java.io.File
 import kotlin.coroutines.coroutineContext
 import kotlin.math.sqrt
+
+data class PrecompileResult(
+    val slotId: String,
+    val width: Int,
+    val height: Int,
+    val seqLen: Int,
+    val compiledSegments: Int,
+    val totalSegments: Int,
+    val allNpuAccelerated: Boolean,
+    val totalTimeMs: Long,
+    val cacheSizeBytes: Long
+)
 
 data class GenerationProgress(
     val stage: String,
@@ -45,9 +60,80 @@ class AnimaPipeline(
         private const val MASK_NEG_INF = -1e4f
     }
 
+    /**
+     * Pre-compiles all DiT segments for a specific `(slotId, width x height)` into its own
+     * isolated NPU cache directory (`cache/npu_slots/<slotId>/s<seqLen>/`) sequentially
+     * (~1 GB peak RAM, zero OOM) so subsequent image generation starts warm immediately.
+     */
+    suspend fun precompileResolution(
+        slotId: String,
+        pkg: AnimaModelPackage,
+        width: Int,
+        height: Int,
+        strictNpuOnly: Boolean = false,
+        onProgress: (currentSeg: Int, totalSegs: Int, detail: String) -> Unit
+    ): PrecompileResult {
+        require(pkg.isReadyForGeneration) {
+            "模型权重不完整，缺少:\n" + pkg.missingComponents.joinToString("\n") { "- $it" }
+        }
+        val alignedW = TfliteResolutionPatcher.alignDimension(width)
+        val alignedH = TfliteResolutionPatcher.alignDimension(height)
+        val seqLen = (alignedW / 16) * (alignedH / 16)
+        val npuCacheDir = ModelLibraryRepository.npuCacheDirForResolution(context, slotId, seqLen)
+
+        val t0 = SystemClock.elapsedRealtime()
+        onProgress(0, pkg.ditSegmentFiles.size, "正在原地适配 ${alignedW}×${alignedH} (s$seqLen)...")
+        val patched = TfliteResolutionPatcher.prepareForResolution(context, pkg, alignedW, alignedH, slotId)
+        val ditMode = if (strictNpuOnly) ExecutionMode.NPU_STRICT else ExecutionMode.NPU_WITH_FALLBACK
+        val totalSegs = patched.ditSegmentPaths.size
+        var compiledSegs = 0
+        var allNpu = true
+
+        for ((idx, segPath) in patched.ditSegmentPaths.withIndex()) {
+            coroutineContext.ensureActive()
+            onProgress(idx, totalSegs, "正在 NPU 编译分段 ${idx + 1}/$totalSegs (${alignedW}×${alignedH} · s$seqLen)...")
+            engine.loadFromFile(segPath, ditMode, npuCacheDir = npuCacheDir).use { session ->
+                if (!session.isNonCpuFullyAccelerated && !session.isFullyAccelerated) {
+                    allNpu = false
+                }
+                compiledSegs++
+                ModelLibraryRepository.recordCompiledResolutionMeta(
+                    context = context,
+                    slotId = slotId,
+                    seqLen = seqLen,
+                    width = alignedW,
+                    height = alignedH,
+                    compiledSegments = compiledSegs,
+                    totalSegments = totalSegs
+                )
+                Log.i(
+                    TAG,
+                    "[Precompile $slotId s$seqLen] seg_${idx + 1}/$totalSegs done in ${session.compileTimeMs}ms | nonCpuFull=${session.isNonCpuFullyAccelerated}"
+                )
+            }
+            System.gc()
+        }
+
+        val totalMs = SystemClock.elapsedRealtime() - t0
+        val cacheBytes = ModelScopeRepository.getDirectorySizeBytes(npuCacheDir)
+        onProgress(totalSegs, totalSegs, "编译完成 (${ModelScopeRepository.formatBytes(cacheBytes)})")
+        return PrecompileResult(
+            slotId = slotId,
+            width = alignedW,
+            height = alignedH,
+            seqLen = seqLen,
+            compiledSegments = compiledSegs,
+            totalSegments = totalSegs,
+            allNpuAccelerated = allNpu,
+            totalTimeMs = totalMs,
+            cacheSizeBytes = cacheBytes
+        )
+    }
+
     suspend fun generate(
         pkg: AnimaModelPackage,
         params: AnimaGenerationParams,
+        slotId: String = pkg.rootDir.name,
         onProgress: (GenerationProgress) -> Unit
     ): GenerationResult {
         require(pkg.isReadyForGeneration) {
@@ -71,14 +157,17 @@ class AnimaPipeline(
         )
         Log.i(TAG, logBuf.toString().trim())
 
+        val npuCacheDir = ModelLibraryRepository.npuCacheDirForResolution(context, slotId, seqLen)
+        val gpuCacheDir = ModelLibraryRepository.gpuCacheDirForSlot(context, slotId)
+
         // ---------------------------------------------------------------------
         // Stage 0: Zero-download in-place FlatBuffer shape adaptation
         // ---------------------------------------------------------------------
         coroutineContext.ensureActive()
-        onProgress(GenerationProgress("分辨率适配", 0, params.steps, "原地适配 ${width}×${height} 静态图与 NPU 缓存通道..."))
-        val patched = TfliteResolutionPatcher.prepareForResolution(context, pkg, width, height)
+        onProgress(GenerationProgress("分辨率适配", 0, params.steps, "原地适配 ${width}×${height} 静态图与独立 NPU 缓存通道 ($slotId)..."))
+        val patched = TfliteResolutionPatcher.prepareForResolution(context, pkg, width, height, slotId)
         if (patched.patchedDit || patched.patchedVae) {
-            logBuf.appendLine("[Stage 0] 原地切换分辨率至 ${width}x${height} (S=$seqLen) 完成")
+            logBuf.appendLine("[Stage 0] 原地切换分辨率至 ${width}x${height} (slot=$slotId, S=$seqLen) 完成")
         }
 
         // ---------------------------------------------------------------------
@@ -90,9 +179,9 @@ class AnimaPipeline(
         val qwenTok = SimpleTokenizer.loadQwen3(pkg.qwenVocabFile, pkg.qwenMergesFile)
         val t5Tok = SimpleTokenizer.loadT5Xxl(pkg.t5TokenizerFile)
 
-        val positiveContext = encodePrompt(pkg, qwenTok, t5Tok, params.prompt, "pos", logBuf, onProgress, params.steps)
+        val positiveContext = encodePrompt(pkg, qwenTok, t5Tok, params.prompt, "pos", gpuCacheDir, logBuf, onProgress, params.steps)
         val negativeContext = if (params.cfgScale > 1.001f) {
-            encodePrompt(pkg, qwenTok, t5Tok, params.negativePrompt, "neg", logBuf, onProgress, params.steps)
+            encodePrompt(pkg, qwenTok, t5Tok, params.negativePrompt, "neg", gpuCacheDir, logBuf, onProgress, params.steps)
         } else null
         val textMs = SystemClock.elapsedRealtime() - tText0
         logBuf.appendLine("[Stage 1] 文本编码 + LLMAdapter 总耗时: ${textMs}ms")
@@ -123,8 +212,8 @@ class AnimaPipeline(
 
         val residentSegments = mutableListOf<LoadedModelSession>()
         // Head/AdaLN (mostly S=1 AdaLN-LoRA matvecs) & Tail (515KB) start fast & accurately on CPU
-        val headSession = engine.loadFromFile(patched.ditHeadPath, ExecutionMode.CPU)
-        val tailSession = engine.loadFromFile(patched.ditTailPath, ExecutionMode.CPU)
+        val headSession = engine.loadFromFile(patched.ditHeadPath, ExecutionMode.CPU, npuCacheDir = npuCacheDir)
+        val tailSession = engine.loadFromFile(patched.ditTailPath, ExecutionMode.CPU, npuCacheDir = npuCacheDir)
 
         try {
             if (!params.sequentialDiTLoading) {
@@ -138,13 +227,17 @@ class AnimaPipeline(
                             "加载 DiT 第 ${idx + 1}/${patched.ditSegmentPaths.size} 段 (${width}×${height})..."
                         )
                     )
-                    val s = engine.loadFromFile(segPath, ditMode)
+                    val s = engine.loadFromFile(segPath, ditMode, npuCacheDir = npuCacheDir)
                     ditUsedNpu = ditUsedNpu || s.isNonCpuFullyAccelerated || s.isFullyAccelerated
                     val msg = "  [NPU Load] seg_$idx (S=$seqLen): compile=${s.compileTimeMs}ms | nonCpuFullAcc=${s.isNonCpuFullyAccelerated}"
                     logBuf.appendLine(msg)
                     Log.i(TAG, msg)
                     residentSegments.add(s)
                 }
+                ModelLibraryRepository.recordCompiledResolutionMeta(
+                    context, slotId, seqLen, width, height,
+                    patched.ditSegmentPaths.size, patched.ditSegmentPaths.size
+                )
             }
 
             for (step in 0 until params.steps) {
@@ -173,6 +266,7 @@ class AnimaPipeline(
                     pkg = pkg,
                     segPaths = patched.ditSegmentPaths,
                     mode = ditMode,
+                    npuCacheDir = npuCacheDir,
                     sequential = params.sequentialDiTLoading,
                     stepIndex = step,
                     totalSteps = params.steps,
@@ -188,12 +282,19 @@ class AnimaPipeline(
                     onProgress = onProgress
                 )
                 ditUsedNpu = ditUsedNpu || stepNpu
+                if (step == 0 && params.sequentialDiTLoading && ditUsedNpu) {
+                    ModelLibraryRepository.recordCompiledResolutionMeta(
+                        context, slotId, seqLen, width, height,
+                        patched.ditSegmentPaths.size, patched.ditSegmentPaths.size
+                    )
+                }
 
                 val predTokens64 = if (negativeContext != null && params.cfgScale > 1.001f) {
                     val (predUncond, _) = runDiTForward(
                         pkg = pkg,
                         segPaths = patched.ditSegmentPaths,
                         mode = ditMode,
+                        npuCacheDir = npuCacheDir,
                         sequential = params.sequentialDiTLoading,
                         stepIndex = step,
                         totalSteps = params.steps,
@@ -255,7 +356,8 @@ class AnimaPipeline(
         val (vaeOuts, vaeModeUsed, vaeCompileMs, vaeInferMs) = runPreferringGpuOrCpu(
             filePath = patched.vaePath,
             inputs = listOf(vaeInput),
-            customCacheKey = "wan21_vae_${width}x${height}"
+            customCacheKey = "${slotId}_wan21_vae_${width}x${height}",
+            gpuCacheDir = gpuCacheDir
         )
         val rgbOut = vaeOuts[0]
         Log.i(
@@ -296,16 +398,17 @@ class AnimaPipeline(
     private fun runPreferringGpuOrCpu(
         filePath: String,
         inputs: List<FloatArray>,
-        customCacheKey: String? = null
+        customCacheKey: String? = null,
+        gpuCacheDir: File? = null
     ): RunWithFallbackResult {
         return try {
-            engine.loadFromFile(filePath, ExecutionMode.GPU, customCacheKey).use { session ->
+            engine.loadFromFile(filePath, ExecutionMode.GPU, customCacheKey, gpuCacheDir = gpuCacheDir).use { session ->
                 val (outs, inferMs) = engine.runFloatInference(session, inputs)
                 RunWithFallbackResult(outs, ExecutionMode.GPU, session.compileTimeMs, inferMs)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "GPU failed for $filePath (${t.javaClass.simpleName}: ${t.message}), falling back to CPU")
-            engine.loadFromFile(filePath, ExecutionMode.CPU, customCacheKey).use { session ->
+            engine.loadFromFile(filePath, ExecutionMode.CPU, customCacheKey, gpuCacheDir = gpuCacheDir).use { session ->
                 val (outs, inferMs) = engine.runFloatInference(session, inputs)
                 RunWithFallbackResult(outs, ExecutionMode.CPU, session.compileTimeMs, inferMs)
             }
@@ -318,6 +421,7 @@ class AnimaPipeline(
         t5Tok: SimpleTokenizer,
         prompt: String,
         label: String,
+        gpuCacheDir: File,
         logBuf: StringBuilder,
         onProgress: (GenerationProgress) -> Unit,
         totalSteps: Int
@@ -347,7 +451,7 @@ class AnimaPipeline(
         }
 
         val tQ0 = SystemClock.elapsedRealtime()
-        val qwenRes = runPreferringGpuOrCpu(qwenFile.absolutePath, listOf(qwenInEmbeds, causalMask))
+        val qwenRes = runPreferringGpuOrCpu(qwenFile.absolutePath, listOf(qwenInEmbeds, causalMask), gpuCacheDir = gpuCacheDir)
         val qwenHidden = qwenRes.outputs[0]
         val qLine = "  Qwen3-0.6B [$label] ($qwenValidLen tok, ${qwenRes.mode}, compile=${qwenRes.compileMs}ms): " +
             "${SystemClock.elapsedRealtime() - tQ0}ms | ${tensorStats("qwen", qwenHidden, qwenValidLen * 1024)}"
@@ -370,7 +474,7 @@ class AnimaPipeline(
         val tgtMask = FloatArray(seqLen) { j -> if (j < t5ValidLen) 0.0f else MASK_NEG_INF }
 
         val tA0 = SystemClock.elapsedRealtime()
-        val adRes = runPreferringGpuOrCpu(adapterFile.absolutePath, listOf(qwenHidden, t5Embeds, srcMask, tgtMask))
+        val adRes = runPreferringGpuOrCpu(adapterFile.absolutePath, listOf(qwenHidden, t5Embeds, srcMask, tgtMask), gpuCacheDir = gpuCacheDir)
         val adapted = adRes.outputs[0]
         val aLine = "  LLMAdapter [$label] ($t5ValidLen tok, ${adRes.mode}, compile=${adRes.compileMs}ms): " +
             "${SystemClock.elapsedRealtime() - tA0}ms | ${tensorStats("adapt", adapted, t5ValidLen * 1024)}"
@@ -393,6 +497,7 @@ class AnimaPipeline(
         pkg: AnimaModelPackage,
         segPaths: List<String>,
         mode: ExecutionMode,
+        npuCacheDir: File,
         sequential: Boolean,
         stepIndex: Int,
         totalSteps: Int,
@@ -457,7 +562,7 @@ class AnimaPipeline(
                     )
                 }
             } else {
-                engine.loadFromFile(segPaths[segIdx], mode).use { seg ->
+                engine.loadFromFile(segPaths[segIdx], mode, npuCacheDir = npuCacheDir).use { seg ->
                     usedNpu = usedNpu || seg.isNonCpuFullyAccelerated || seg.isFullyAccelerated
                     val (segOuts, inferMs) = engine.runFloatInference(seg, inputs)
                     hidden = segOuts[0]

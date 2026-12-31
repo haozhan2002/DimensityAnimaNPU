@@ -23,7 +23,8 @@ data class GeneratedImageRecord(
     val width: Int,
     val height: Int,
     val totalTimeMs: Long,
-    val ditUsedNpu: Boolean
+    val ditUsedNpu: Boolean,
+    val modelName: String = ""
 )
 
 /**
@@ -53,7 +54,8 @@ object HistoryRepository {
         width: Int,
         height: Int,
         totalTimeMs: Long,
-        ditUsedNpu: Boolean
+        ditUsedNpu: Boolean,
+        modelName: String = ""
     ): GeneratedImageRecord {
         val dir = historyDir(context)
         val now = System.currentTimeMillis()
@@ -78,7 +80,8 @@ object HistoryRepository {
             width = width,
             height = height,
             totalTimeMs = totalTimeMs,
-            ditUsedNpu = ditUsedNpu
+            ditUsedNpu = ditUsedNpu,
+            modelName = modelName
         )
 
         val current = listRecords(context).toMutableList()
@@ -118,7 +121,8 @@ object HistoryRepository {
                         width = o.optInt("width", 512),
                         height = o.optInt("height", 512),
                         totalTimeMs = o.optLong("totalTimeMs", 0L),
-                        ditUsedNpu = o.optBoolean("ditUsedNpu", true)
+                        ditUsedNpu = o.optBoolean("ditUsedNpu", true),
+                        modelName = o.optString("modelName", "")
                     )
                 )
             }
@@ -175,6 +179,7 @@ object HistoryRepository {
                     put("height", r.height)
                     put("totalTimeMs", r.totalTimeMs)
                     put("ditUsedNpu", r.ditUsedNpu)
+                    put("modelName", r.modelName)
                 }
             )
         }
