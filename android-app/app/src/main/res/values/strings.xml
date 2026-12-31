@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dimensity Anima NPU</string>
+    <string name="tab_anima_gen">生图</string>
+    <string name="tab_history">已生成</string>
+    <string name="tab_model_mgr">模型管理</string>
+    <string name="tab_npu_bench">NPU 压测</string>
+    <string name="default_prompt">masterpiece, best quality, 1girl, silver hair, glowing cyan eyes, cyberpunk night city rooftop, cinematic lighting, anime illustration</string>
+    <string name="default_negative">lowres, bad anatomy, blurry, worst quality</string>
+</resources>
