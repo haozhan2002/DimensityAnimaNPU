@@ -8,8 +8,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -52,6 +54,10 @@ import com.dimensity.anima.storage.GenerationPreset
 import com.dimensity.anima.storage.HistoryAdapter
 import com.dimensity.anima.storage.HistoryRepository
 import com.dimensity.anima.storage.PresetRepository
+import com.dimensity.anima.tags.PromptTokenParser
+import com.dimensity.anima.tags.TagAutocompleteHelper
+import com.dimensity.anima.tags.TagBrowserDialog
+import com.dimensity.anima.tags.TagRepository
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.tabs.TabLayout
 import com.google.android.material.textfield.TextInputEditText
@@ -83,12 +89,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var npuEngine: LiteRtNpuEngine
     private lateinit var deviceInfo: DeviceNpuInfo
     private lateinit var historyAdapter: HistoryAdapter
+    private lateinit var promptAutoHelper: TagAutocompleteHelper
+    private lateinit var negAutoHelper: TagAutocompleteHelper
     private var currentModelPkg: AnimaModelPackage? = null
     private var lastGeneratedBitmap: Bitmap? = null
     private var activeJob: Job? = null
     private var pendingDownloadRepoId: String? = null
+    private var pendingCsvMergeMode: Boolean = true
     private var selectedWidth: Int = 512
     private var selectedHeight: Int = 512
+
+    private val pickTagCsvLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            importCustomTagCsv(uri, pendingCsvMergeMode)
+        }
+    }
 
     private val requestNotifPerm = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -127,8 +144,8 @@ class MainActivity : AppCompatActivity() {
                 runNpuBenchmarks()
             }
             intent?.getBooleanExtra("auto_generate", false) == true -> {
-                intent.getStringExtra("prompt")?.let { binding.etPrompt.setText(it) }
-                intent.getStringExtra("neg_prompt")?.let { binding.etNegativePrompt.setText(it) }
+                intent.getStringExtra("prompt")?.let { promptAutoHelper.setTextSilently(it) }
+                intent.getStringExtra("neg_prompt")?.let { negAutoHelper.setTextSilently(it) }
                 if (intent.hasExtra("width") && intent.hasExtra("height")) {
                     setSelectedResolution(
                         intent.getIntExtra("width", 512),
@@ -243,6 +260,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnLoadPreset.setOnClickListener { showLoadPresetDialog() }
         binding.btnSavePreset.setOnClickListener { showSavePresetDialog() }
         binding.btnManagePresets.setOnClickListener { showManagePresetsDialog() }
+
+        // Offline Bilingual Tag Autocomplete (150k+ Danbooru + Anima) & Category Browser
+        setupTagAutocomplete()
 
         binding.btnPreset6.setOnClickListener { binding.etSteps.setText("6") }
         binding.btnPreset8.setOnClickListener { binding.etSteps.setText("8") }
@@ -381,9 +401,163 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun setupTagAutocomplete() {
+        promptAutoHelper = TagAutocompleteHelper(
+            editText = binding.etPrompt,
+            panelView = binding.cardPromptSuggestions,
+            recyclerView = binding.rvPromptSuggestions,
+            headerView = binding.tvPromptSugHeader,
+            closeButton = binding.btnClosePromptSug,
+            scope = lifecycleScope,
+            getIndex = { TagRepository.getOrLoadIndex(applicationContext) }
+        )
+        negAutoHelper = TagAutocompleteHelper(
+            editText = binding.etNegativePrompt,
+            panelView = binding.cardNegSuggestions,
+            recyclerView = binding.rvNegSuggestions,
+            headerView = binding.tvNegSugHeader,
+            closeButton = binding.btnCloseNegSug,
+            scope = lifecycleScope,
+            getIndex = { TagRepository.getOrLoadIndex(applicationContext) }
+        )
+
+        // Preload 150k tag index asynchronously on startup so first keystroke has zero wait
+        lifecycleScope.launch {
+            runCatching {
+                val idx = TagRepository.getOrLoadIndex(applicationContext)
+                updateTagToolbarLabel(idx.size, idx.isCustom)
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to preload tag dictionary: ${err.message}")
+            }
+        }
+
+        binding.btnOpenTagBrowser.setOnClickListener {
+            promptAutoHelper.hidePanel()
+            negAutoHelper.hidePanel()
+            lifecycleScope.launch {
+                val groups = TagRepository.getOrLoadCategories(applicationContext)
+                val idx = TagRepository.getOrLoadIndex(applicationContext)
+                TagBrowserDialog.show(
+                    context = this@MainActivity,
+                    scope = lifecycleScope,
+                    groups = groups,
+                    index = idx,
+                    onAppendPositive = { formatted ->
+                        val cur = binding.etPrompt.text?.toString().orEmpty()
+                        val updated = PromptTokenParser.appendTagCleanly(cur, formatted)
+                        promptAutoHelper.setTextSilently(updated)
+                        binding.etPrompt.setSelection(updated.length)
+                    },
+                    onAppendNegative = { formatted ->
+                        val cur = binding.etNegativePrompt.text?.toString().orEmpty()
+                        val updated = PromptTokenParser.appendTagCleanly(cur, formatted)
+                        negAutoHelper.setTextSilently(updated)
+                        binding.etNegativePrompt.setSelection(updated.length)
+                    }
+                )
+            }
+        }
+
+        binding.btnManageTagDict.setOnClickListener { showTagDictionaryManagerDialog() }
+
+        binding.btnCleanupPrompt.setOnClickListener {
+            val cleanedPos = PromptTokenParser.cleanupPrompt(binding.etPrompt.text?.toString().orEmpty())
+            val cleanedNeg = PromptTokenParser.cleanupPrompt(binding.etNegativePrompt.text?.toString().orEmpty())
+            promptAutoHelper.setTextSilently(cleanedPos)
+            negAutoHelper.setTextSilently(cleanedNeg)
+            Toast.makeText(this, "已规整中英文逗号与多余空格", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun updateTagToolbarLabel(totalCount: Int, isCustom: Boolean) {
+        val countStr = if (totalCount >= 1000) "${totalCount / 1000}k词" else "${totalCount}词"
+        binding.btnOpenTagBrowser.text = if (isCustom) "分类词典 ($countStr*)" else "分类词典 ($countStr)"
+    }
+
+    private fun showTagDictionaryManagerDialog() {
+        lifecycleScope.launch {
+            val idx = TagRepository.getOrLoadIndex(applicationContext)
+            val st = idx.status()
+            val msg = buildString {
+                appendLine("当前词库：${st.sourceLabel}")
+                appendLine("词条总数：${"%,d".format(st.totalCount)} 条（含中文翻译 ${"%,d".format(st.zhCount)} 条）")
+                appendLine()
+                appendLine("支持功能：")
+                appendLine("• 输英文前缀/词片段/缩写自动联想（空格与下划线互通）")
+                appendLine("• 直接输中文（如 银发、水手服、初音）搜英文 Tag 并原地替换")
+                appendLine("• 按 Anima 官方规范自动转空格，画师自动补 @ 前缀（直接输入 @ 可检索 6.3 万画师）")
+                appendLine()
+                appendLine("导入自定义 CSV 说明：")
+                appendLine("兼容 A1111 / ComfyUI / BooruTagCart 等主流格式（tag,zh；tag,cat,count,aliases；tag,cat,count,aliases,zh；支持 .csv/.tsv/.gz）。")
+            }
+
+            val builder = MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle("离线 Tag 词库管理")
+                .setMessage(msg)
+                .setPositiveButton("导入 CSV (合并)") { _, _ ->
+                    pendingCsvMergeMode = true
+                    pickTagCsvLauncher.launch(arrayOf("*/*"))
+                }
+                .setNegativeButton("导入 CSV (独立替换)") { _, _ ->
+                    pendingCsvMergeMode = false
+                    pickTagCsvLauncher.launch(arrayOf("*/*"))
+                }
+
+            if (st.isCustom) {
+                builder.setNeutralButton("恢复内置 15万库") { _, _ ->
+                    lifecycleScope.launch {
+                        val restored = TagRepository.resetToBuiltIn(applicationContext)
+                        updateTagToolbarLabel(restored.totalCount, restored.isCustom)
+                        Toast.makeText(
+                            this@MainActivity,
+                            "已恢复内置全量词库（${"%,d".format(restored.totalCount)} 条）",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            } else {
+                builder.setNeutralButton("关闭", null)
+            }
+            builder.show()
+        }
+    }
+
+    private fun importCustomTagCsv(uri: Uri, mergeWithBuiltIn: Boolean) {
+        val displayName = resolveDisplayName(uri)
+        Toast.makeText(this, "正在解析并建立离线索引：$displayName ...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            runCatching {
+                TagRepository.importCustomCsv(applicationContext, uri, displayName, mergeWithBuiltIn)
+            }.onSuccess { status ->
+                updateTagToolbarLabel(status.totalCount, status.isCustom)
+                Toast.makeText(
+                    this@MainActivity,
+                    "导入成功！当前 ${"%,d".format(status.totalCount)} 条词条（${"%,d".format(status.zhCount)} 条中文）",
+                    Toast.LENGTH_LONG
+                ).show()
+            }.onFailure { err ->
+                Toast.makeText(
+                    this@MainActivity,
+                    "词库导入失败：${err.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val name = c.getString(0)
+                if (!name.isNullOrBlank()) return name
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "custom.csv"
+    }
+
     private fun applyPreset(preset: GenerationPreset) {
-        binding.etPrompt.setText(preset.prompt)
-        binding.etNegativePrompt.setText(preset.negativePrompt)
+        promptAutoHelper.setTextSilently(preset.prompt)
+        negAutoHelper.setTextSilently(preset.negativePrompt)
         setSelectedResolution(preset.width, preset.height)
         binding.etSteps.setText(preset.steps.toString())
         binding.etCfg.setText(preset.cfgScale.toString())
@@ -562,8 +736,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun reuseHistoryParams(record: GeneratedImageRecord) {
-        binding.etPrompt.setText(record.prompt)
-        binding.etNegativePrompt.setText(record.negativePrompt)
+        promptAutoHelper.setTextSilently(record.prompt)
+        negAutoHelper.setTextSilently(record.negativePrompt)
         setSelectedResolution(record.width, record.height)
         binding.etSteps.setText(record.steps.toString())
         binding.etCfg.setText(record.cfgScale.toString())
@@ -953,11 +1127,13 @@ class MainActivity : AppCompatActivity() {
                     "打造的完全离线本地 AI 绘图客户端。\n\n" +
                     "• 推理引擎：Google AI Edge LiteRT 2.5.0 + MediaTek NeuroPilot\n" +
                     "• 端侧模型包：魔搭社区 $repoId（单包原地切换多分辨率）\n" +
-                    "• 支持架构：Anima-Turbo v1.1 (2B DiT) + Qwen3-0.6B + LLMAdapter + Wan 2.1 16ch VAE\n\n" +
-                    "开源与模型致谢：\n" +
-                    "- circlestone-labs/Anima (Cosmos-Predict2)\n" +
-                    "- Alibaba Qwen3-0.6B (Apache-2.0)\n" +
-                    "- Alibaba Wan 2.1 VAE (Apache-2.0)\n" +
+                    "• 支持架构：Anima-Turbo v1.2 / v1.1 (2B DiT) + Qwen3-0.6B + LLMAdapter + Wan 2.1 16ch VAE\n" +
+                    "• 离线词库：内置 15 万条 Danbooru+Anima 中英双语联想补全与自定义 CSV 导入\n\n" +
+                    "开源协议与致谢：\n" +
+                    "- 本应用源码：GNU GPL-3.0\n" +
+                    "- 离线标签翻译词库：xhoxye/BooruTagCart (GPL-3.0)\n" +
+                    "- circlestone-labs/Anima (Non-Commercial License)\n" +
+                    "- Alibaba Qwen3-0.6B & Wan 2.1 VAE (Apache-2.0)\n" +
                     "- Google AI Edge LiteRT (Apache-2.0)"
             )
             .setPositiveButton("知道了", null)

@@ -50,6 +50,12 @@
 │           ├── storage/
 │           │   ├── HistoryRepository.kt        # 本地已生成历史画廊 (大图/参数复用/相册保存/分享/删除)
 │           │   └── PresetRepository.kt         # 多组自定义参数预设管理
+│           ├── tags/
+│           │   ├── TagModels.kt                # Tag 分类/热度/Anima 官方格式模型 (画师自动补 @)
+│           │   ├── PromptTokenParser.kt        # 光标级局部 Tag 解析与权重括号无损替换
+│           │   ├── TagRepository.kt            # 15万全量离线下拉检索引擎 (中英双向) + 自定义 CSV 导入
+│           │   ├── TagAutocompleteHelper.kt    # 非抢焦内联联想补全下拉控制器
+│           │   └── TagBrowserDialog.kt         # 11 大类中文 Tag 快捷点选与全库检索弹窗
 │           ├── npu/
 │           │   ├── SoCDetector.kt              # 联发科全系天玑 SoC 识别 + Neuron 驱动库扫描 + RAM 策略
 │           │   ├── LiteRtNpuEngine.kt          # LiteRT 2.5.0 CompiledModel (NPU 严格/回退/GPU/CPU)
@@ -66,12 +72,13 @@
 │   ├── safetensors_reader.py      # 纯 Python + NumPy `.safetensors` (BF16/FP16/FP32) 解析器
 │   ├── tflite_builder.py          # 标准 TFL3 FlatBuffer 构建器 (支持 fp16_dequant / int8_direct)
 │   ├── build_real_anima_bundle.py # 一键将 ComfyUI 真实 Anima (v1.2/v1.1) 权重导出为天玑 NPU 模型包
+│   ├── build_tag_dict.py          # 生成离线 15万条 Danbooru+Anima 中英双语词库与分类词典
 │   ├── publish_modelscope.py      # 生成 manifest.json (SHA-256) 与 Model Card 并一键发布到魔搭
 │   ├── bench_quant_npu.py         # 真机 1:1 单层 DiT 多量化格式 (FP16/INT8) NPU 基准生成器
 │   ├── generate_probe_models.py   # 内置探针生成器
 │   └── verify_tflite.py           # 独立 TFLite FlatBuffer 二进制结构校验器
 ├── release/
-│   └── DimensityAnimaNPU-v1.2.1-arm64-release.apk  # 已签名可直接分发的正式版 APK (22.67 MB)
+│   └── DimensityAnimaNPU-v1.3.0-arm64-release.apk  # 已签名可直接分发的正式版 APK (~25 MB)
 └── scripts/
     ├── debug_phone.ps1            # 一键 ADB 设备摸底 + 安装 APK + 自动跑压测 + 抓日志
     └── push_anima_models.ps1      # 一键推送转换好的 Anima 模型包到手机
@@ -79,14 +86,15 @@
 
 ---
 
-## 快速上手（分发版 v1.2.1 · 内置 Anima-Turbo v1.2）
+## 快速上手（分发版 v1.3.0 · 内置 Anima-Turbo v1.2 + 15万离线中英 Tag 补全）
 
 ### 方式 A：终端用户直接使用（推荐）
-1. 前往 [GitHub Releases](https://github.com/haozhan2002/DimensityAnimaNPU/releases) 下载正式签名版 APK（`DimensityAnimaNPU-v1.2.1-arm64-release.apk`，约 **22.67 MB**，`arm64-v8a`，适配 Android 15/16 Edge-to-Edge 状态栏与导航栏安全区），或自行编译。
+1. 前往 [GitHub Releases](https://github.com/haozhan2002/DimensityAnimaNPU/releases) 下载正式签名版 APK（`DimensityAnimaNPU-v1.3.0-arm64-release.apk`，约 **25 MB**，`arm64-v8a`，适配 Android 15/16 Edge-to-Edge 状态栏与导航栏安全区），或自行编译。
 2. *(非天玑 9400/9500 的天玑机主建议先切到「NPU 压测」点一键验机：零流量内置 4 MB Anima 同架构单层探针，确认 `isNonCpuFullyAccelerated=true` 后再下载大模型！)*
 3. 打开 App 进入 **「模型管理」** 标签页，默认仓库已预填最新魔搭公开仓 **`caacobe/anima-turbo-v1.2-dimensity-npu`**（点击「切换版本」也可一键切换 `v1.2 / v1.1` 或自定义镜像，升级时自动跳过未变的 1 GB 文本/VAE 文件并清理旧缓存）。
 4. 点击 **「从魔搭一键下载 / 续传」**（支持前台通知栏保活、HTTP `Range` 断点续传与 SHA-256 逐文件校验，建议预留 ≥ 8.5 GB 空间）。
 5. 下载完成后切回 **「生图」**：
+   - **15 万词离线中英双语 Tag 自动补全 & 分类词典**：正/负向提示词输入框均支持输入一半英文（如 `silv` / `long_h`）、中文（如 `银发` / `水手服` / `初音未来`）或 `@` 画师名实时下拉联想，按 Anima 官方规范自动转空格并为画师补 `@` 前缀，权重括号 `(tag:1.2)` 内局部替换不破坏结构；支持 **11 大类快捷分类词典弹窗** 与 **导入自定义 CSV/TSV/GZ 词库**（合并或替换）；
    - 支持 **单包零流量原地多分辨率切换**（`512×512`、`512×768`、`768×512`、`640×896`、`768×1024`、`1024×768`、`832×1216`、`1024×1024` 及 16 倍数自定义宽高；按 token 数独立缓存 NPU 编译结果，同面积横竖图共享 DiT 缓存，首次编译后秒切）；
    - 支持 **参数预设管理**（保存/载入/删除多个自定义预设，内置 3 个常用模板）；
    - 支持 **每次生成自动随机种子开关**；
@@ -136,7 +144,7 @@ adb pull /sdcard/Android/data/com.dimensity.anima/files/last_output.png .
 ## 开源协议与第三方模型声明
 
 - **本项目源码协议**：本仓库中的所有自研代码（Android 客户端、纯 Python 模型转换器与发布脚本等）采用 **[GNU General Public License v3.0 (GPL-3.0)](./LICENSE)** 开源协议。任何基于本项目源码进行的修改、二次开发或重新打包分发（包括但不限于修改名称、界面或集成后分发 APK），均须保留版权声明并在 **GPL-3.0** 协议下公开完整修改后的源代码。
-- **第三方依赖库**：本项目使用了 Google AI Edge LiteRT (`Apache-2.0`)、AndroidX / Material Components (`Apache-2.0`)、Kotlin Coroutines (`Apache-2.0`) 及 NumPy (`BSD-3-Clause`)，均兼容 GPL-3.0。
+- **第三方依赖库与词库致谢**：本项目使用了 Google AI Edge LiteRT (`Apache-2.0`)、AndroidX / Material Components (`Apache-2.0`)、Kotlin Coroutines (`Apache-2.0`)、NumPy (`BSD-3-Clause`)，以及内置离线 Danbooru 中文标签词库整理自 [xhoxye/BooruTagCart](https://github.com/xhoxye/BooruTagCart) (`GPL-3.0`)，均兼容 GPL-3.0。
 - **第三方模型权重**：魔搭（ModelScope）模型仓中托管的权重文件不包含在本源码仓库内，仍各自遵循其原始上游许可协议：
   - **Anima-Turbo (v1.1 / v1.2)**：遵循 [CircleStone Labs Non-Commercial License](https://www.modelscope.cn/models/circlestone-labs/Anima)（个人使用及生成图片商用允许，禁止作为付费云端 API 或商业软件产品打包牟利）。
   - **Qwen3-0.6B** & **Wan 2.1 VAE**：遵循 `Apache-2.0`。
